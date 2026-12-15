@@ -37,6 +37,7 @@
 //   ComputeShaderBytecodeThreshold=0	Compile compute shaders at or below this size in KiB synchronously; set to 0 (default) to use the default of 10 KiB; only applies when SafeMode=1. Measures actual DXIL/SHEX code size (excluding debug/reflection metadata) and respects SFI0/STAT.
 //   SafeMode=1				Set to 1 to create rare geometry-producing PSOs (geometry/tessellation/stream-output/mesh) synchronously and enable ComputeShaderBytecodeThreshold logic.
 //   WaitForCachedBlob=1	Wait for the real PSO before returning cached pipeline data (Should always be on, but can be disabled for testing).
+//   CompileWorkerPercent=0	Percentage of hardware threads used for background PSO compilation (1-100); set to 0 (default) to use automatic 50%.
 
 
 // e.g:
@@ -48,6 +49,7 @@
 // ComputeShaderBytecodeThreshold=0
 // SafeMode=1
 // WaitForCachedBlob=1
+// CompileWorkerPercent=0
 //*/
 
 struct AsyncPipelineDiagnostics
@@ -118,7 +120,8 @@ static constexpr bool allow_addons_to_modify_fallback_pipelines = false;
 static constexpr bool defer_async_pipeline_library_stores = true;
 static constexpr bool async_graphics_fallback_enabled = true;
 static constexpr bool async_compute_fallback_enabled = true;
-static constexpr unsigned int async_pipeline_compile_worker_thread_percentage = 75;
+static constexpr unsigned int default_async_pipeline_compile_worker_thread_percentage = 50;
+static unsigned int async_pipeline_compile_worker_thread_percentage = default_async_pipeline_compile_worker_thread_percentage;
 static constexpr uint64_t async_pipeline_queue_operation_warning_threshold_us = 10'000;
 static constexpr uint64_t async_pipeline_log_interval = 512;
 static constexpr size_t async_pipeline_unordered_map_reserve = 20'000;
@@ -176,6 +179,16 @@ static void load_async_pipeline_config()
 		reshade::global_config().get("ASYNC", "Sentinel", use_global_sentinel_fallback_pso);
 		async_pipeline_debug_diagnostics = reshade::global_config().get("ASYNC", "Debug");
 		reshade::global_config().get("ASYNC", "WaitForCachedBlob", async_pipeline_wait_for_cached_blob);
+
+		unsigned int compile_worker_percent = default_async_pipeline_compile_worker_thread_percentage;
+		if (reshade::global_config().get("ASYNC", "CompileWorkerPercent", compile_worker_percent))
+		{
+			if (compile_worker_percent == 0)
+				compile_worker_percent = default_async_pipeline_compile_worker_thread_percentage;
+			else if (compile_worker_percent > 100)
+				compile_worker_percent = 100;
+		}
+		async_pipeline_compile_worker_thread_percentage = compile_worker_percent;
 	});
 }
 

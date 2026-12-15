@@ -138,7 +138,7 @@ but fallback handles are never exposed as command-list bindings.
 
 ## Compile workers
 
-The worker pool is fixed at 75% of available hardware threads, rounded by the
+The worker pool defaults to `[ASYNC] CompileWorkerPercent=0` (automatic 50% of available hardware threads, configurable 1-100%, running at `THREAD_PRIORITY_BELOW_NORMAL`), rounded by the
 worker-count helper. Every worker that claims a job may immediately invoke native
 pipeline creation. There is no frame-time controller, Present integration,
 compile-slot limiter, or runtime concurrency adjustment.
