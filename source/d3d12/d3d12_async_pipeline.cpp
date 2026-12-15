@@ -3293,6 +3293,8 @@ private:
 
 	void worker_loop()
 	{
+		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+
 		moodycamel::ConsumerToken urgent_token(_urgent_compile_queue);
 		moodycamel::ConsumerToken normal_token(_normal_compile_queue);
 		for (;;)
