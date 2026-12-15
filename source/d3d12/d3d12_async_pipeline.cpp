@@ -195,9 +195,9 @@ class D3D12AsyncPipelineManager;
 static void register_async_pipeline_proxy(ID3D12PipelineState *pipeline_state, D3D12AsyncPipelineProxy *proxy);
 static void unregister_async_pipeline_proxy(ID3D12PipelineState *pipeline_state);
 static D3D12AsyncPipelineProxy *try_addref_async_pipeline_proxy(ID3D12PipelineState *pipeline_state);
-static void enqueue_async_residency_make_resident(D3D12AsyncPipelineManager *manager, ID3D12Pageable *pageable);
-static void enqueue_async_residency_priority(D3D12AsyncPipelineManager *manager, ID3D12Pageable *pageable, D3D12_RESIDENCY_PRIORITY priority);
-static bool prioritize_async_compile_job(D3D12AsyncPipelineManager *manager, uint64_t id);
+static void enqueue_async_residency_make_resident(const std::weak_ptr<D3D12AsyncPipelineManager> &weak_manager, ID3D12Pageable *pageable);
+static void enqueue_async_residency_priority(const std::weak_ptr<D3D12AsyncPipelineManager> &weak_manager, ID3D12Pageable *pageable, D3D12_RESIDENCY_PRIORITY priority);
+static bool prioritize_async_compile_job(const std::weak_ptr<D3D12AsyncPipelineManager> &weak_manager, uint64_t id);
 static AsyncPipelineParallelNodeMap<ID3D12PipelineState *, D3D12AsyncPipelineProxy *> g_async_pipeline_proxy_registry = []() {
 	AsyncPipelineParallelNodeMap<ID3D12PipelineState *, D3D12AsyncPipelineProxy *> registry;
 	registry.reserve(async_pipeline_unordered_map_reserve);
@@ -332,10 +332,10 @@ struct AsyncDeferredPipelineStore
 class DECLSPEC_UUID("8F4A52A3-B932-4FE2-9F6F-18D62D98D6D4") D3D12AsyncPipelineProxy final : public ID3D12PipelineState
 {
 public:
-	D3D12AsyncPipelineProxy(D3D12AsyncPipelineManager *manager, ID3D12Device *device, ID3D12PipelineState *fallback, uint64_t id) :
-		_manager(manager), _device(device), _fallback(fallback), _current(fallback), _id(id)
+	D3D12AsyncPipelineProxy(std::weak_ptr<D3D12AsyncPipelineManager> manager, ID3D12Device *device, ID3D12PipelineState *fallback, uint64_t id) :
+		_manager(std::move(manager)), _device(device), _fallback(fallback), _current(fallback), _id(id)
 	{
-		assert(_manager != nullptr && _device != nullptr && _fallback != nullptr);
+		assert(_device != nullptr && _fallback != nullptr);
 		_device->AddRef();
 		register_async_pipeline_proxy(static_cast<ID3D12PipelineState *>(this), this);
 	}
@@ -441,6 +441,8 @@ public:
 				_private_data.erase(it);
 				++_metadata_version;
 			}
+			if (ID3D12PipelineState *const published = _published_real.load(std::memory_order_acquire))
+				published->SetPrivateData(guid, 0, nullptr);
 			return S_OK;
 		}
 
@@ -453,6 +455,8 @@ public:
 		value.data.resize(DataSize);
 		std::memcpy(value.data.data(), pData, DataSize);
 		++_metadata_version;
+		if (ID3D12PipelineState *const published = _published_real.load(std::memory_order_acquire))
+			published->SetPrivateData(guid, DataSize, pData);
 		return S_OK;
 	}
 	HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID guid, const IUnknown *pData) override
@@ -465,6 +469,8 @@ public:
 				_private_data.erase(it);
 				++_metadata_version;
 			}
+			if (ID3D12PipelineState *const published = _published_real.load(std::memory_order_acquire))
+				published->SetPrivateDataInterface(guid, nullptr);
 			return S_OK;
 		}
 
@@ -476,6 +482,8 @@ public:
 		value.data.clear();
 		value.object.reset(const_cast<IUnknown *>(pData));
 		++_metadata_version;
+		if (ID3D12PipelineState *const published = _published_real.load(std::memory_order_acquire))
+			published->SetPrivateDataInterface(guid, pData);
 		return S_OK;
 	}
 	HRESULT STDMETHODCALLTYPE SetName(LPCWSTR Name) override
@@ -484,6 +492,8 @@ public:
 		_name = Name != nullptr ? Name : L"";
 		_has_name = Name != nullptr;
 		++_metadata_version;
+		if (ID3D12PipelineState *const published = _published_real.load(std::memory_order_acquire))
+			published->SetName(Name != nullptr ? Name : L"");
 		return S_OK;
 	}
 	HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **ppvDevice) override { return _device->QueryInterface(riid, ppvDevice); }
@@ -497,6 +507,12 @@ public:
 			if (should_log_periodic(get_cached_blob_count))
 				reshade::log::message(reshade::log::level::info, "[ASYNC] Async D3D12 PSO proxy %llu: GetCachedBlob wait disabled; forwarding to current %s PSO.", static_cast<unsigned long long>(_id), native == _published_real.load(std::memory_order_acquire) ? "real" : "fallback");
 			return native->GetCachedBlob(ppBlob);
+		}
+
+		if (_published_real.load(std::memory_order_acquire) == nullptr)
+		{
+			if (!_compile_priority_requested.exchange(true, std::memory_order_relaxed) && !prioritize_async_compile_job(_manager, _id))
+				_compile_priority_requested.store(false, std::memory_order_relaxed);
 		}
 
 		com_ptr<ID3D12PipelineState> real;
@@ -545,7 +561,7 @@ public:
 		if constexpr (!defer_async_pipeline_library_stores)
 			return library->StorePipeline(name, current_native());
 
-		if (ID3D12PipelineState *const real = real_for_store_addref())
+		if (ID3D12PipelineState *const real = real_addref())
 		{
 			const HRESULT hr = library->StorePipeline(name, real);
 			real->Release();
@@ -554,7 +570,7 @@ public:
 
 		{
 			std::lock_guard<std::mutex> lock(_deferred_store_mutex);
-			if (ID3D12PipelineState *const real = real_for_store_addref())
+			if (ID3D12PipelineState *const real = real_addref())
 			{
 				const HRESULT hr = library->StorePipeline(name, real);
 				real->Release();
@@ -628,7 +644,7 @@ public:
 			_make_resident_requested = true;
 		}
 
-		if (ID3D12PipelineState *const real = real_for_residency_addref())
+		if (ID3D12PipelineState *const real = real_addref())
 		{
 			enqueue_async_residency_make_resident(_manager, real);
 			real->Release();
@@ -647,7 +663,7 @@ public:
 			_has_residency_priority = true;
 		}
 
-		if (ID3D12PipelineState *const real = real_for_residency_addref())
+		if (ID3D12PipelineState *const real = real_addref())
 		{
 			enqueue_async_residency_priority(_manager, real, priority);
 			real->Release();
@@ -663,18 +679,7 @@ private:
 		return std::find_if(_private_data.cbegin(), _private_data.cend(), [&guid](const auto &entry) { return AsyncPrivateDataGuidEqual {}(entry.first, guid); });
 	}
 
-	ID3D12PipelineState *real_for_residency_addref() const
-	{
-		std::lock_guard<std::mutex> lock(_real_mutex);
-		ID3D12PipelineState *real = _published_real.load(std::memory_order_relaxed);
-		if (real == nullptr)
-			real = _pending_real.get();
-		if (real != nullptr)
-			real->AddRef();
-		return real;
-	}
-
-	ID3D12PipelineState *real_for_store_addref() const
+	ID3D12PipelineState *real_addref() const
 	{
 		std::lock_guard<std::mutex> lock(_real_mutex);
 		ID3D12PipelineState *real = _published_real.load(std::memory_order_relaxed);
@@ -783,7 +788,7 @@ private:
 		}
 	}
 
-	D3D12AsyncPipelineManager *_manager = nullptr;
+	std::weak_ptr<D3D12AsyncPipelineManager> _manager;
 	LONG _ref = 1;
 	ID3D12Device *_device = nullptr;
 	com_ptr<ID3D12PipelineState> _fallback;
@@ -951,7 +956,7 @@ struct CopiedGraphicsPipelineDesc
 {
 	D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
 	com_ptr<ID3D12RootSignature> root_signature;
-	std::vector<uint8_t> vs, ps, ds, hs, gs, cached_pso;
+	std::vector<uint8_t> vs, ps, ds, hs, gs;
 	std::vector<D3D12_INPUT_ELEMENT_DESC> input_elements;
 	std::vector<std::string> semantic_names;
 	std::vector<D3D12_SO_DECLARATION_ENTRY> stream_output_entries;
@@ -997,12 +1002,6 @@ struct CopiedGraphicsPipelineDesc
 		copy_bytecode(source.HS, hs, desc.HS);
 		copy_bytecode(source.GS, gs, desc.GS);
 
-		if (source.CachedPSO.pCachedBlob != nullptr && source.CachedPSO.CachedBlobSizeInBytes != 0)
-		{
-			cached_pso.resize(source.CachedPSO.CachedBlobSizeInBytes);
-			std::memcpy(cached_pso.data(), source.CachedPSO.pCachedBlob, source.CachedPSO.CachedBlobSizeInBytes);
-			desc.CachedPSO = { cached_pso.data(), cached_pso.size() };
-		}
 		// Classic CreateGraphicsPipelineState cannot reliably consume stream/library cached blobs.
 		desc.CachedPSO = {};
 
@@ -1045,7 +1044,7 @@ struct CopiedComputePipelineDesc
 {
 	D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {};
 	com_ptr<ID3D12RootSignature> root_signature;
-	std::vector<uint8_t> cs, cached_pso;
+	std::vector<uint8_t> cs;
 	bool copy_verified = true;
 	std::string copy_error;
 
@@ -1061,12 +1060,6 @@ struct CopiedComputePipelineDesc
 		desc.pRootSignature = root_signature.get();
 		CopiedGraphicsPipelineDesc::copy_bytecode(source.CS, cs, desc.CS);
 
-		if (source.CachedPSO.pCachedBlob != nullptr && source.CachedPSO.CachedBlobSizeInBytes != 0)
-		{
-			cached_pso.resize(source.CachedPSO.CachedBlobSizeInBytes);
-			std::memcpy(cached_pso.data(), source.CachedPSO.pCachedBlob, source.CachedPSO.CachedBlobSizeInBytes);
-			desc.CachedPSO = { cached_pso.data(), cached_pso.size() };
-		}
 		// Classic CreateComputePipelineState cannot reliably consume stream/library cached blobs.
 		desc.CachedPSO = {};
 	}
@@ -1696,7 +1689,7 @@ static bool convert_pipeline_state_stream_to_compute_desc(const D3D12_PIPELINE_S
 	return true;
 }
 
-class D3D12AsyncPipelineManager final
+class D3D12AsyncPipelineManager final : public std::enable_shared_from_this<D3D12AsyncPipelineManager>
 {
 public:
 	struct ResidencyJob
@@ -1729,6 +1722,8 @@ public:
 
 		// These interfaces only exist when the D3D12 debug layer was enabled before
 		// device creation. Cache them instead of querying once per compiled PSO.
+		_device->QueryInterface(&_device1);
+		_device->QueryInterface(&_device2);
 		_device->QueryInterface(&_info_queue);
 		if (SUCCEEDED(_device->QueryInterface(&_info_queue1)))
 		{
@@ -1745,6 +1740,19 @@ public:
 	}
 	~D3D12AsyncPipelineManager()
 	{
+		shutdown();
+		_device->Release();
+	}
+
+	// Set once by create_d3d12_async_pipeline_manager; proxies only hold weak references.
+	std::shared_ptr<D3D12AsyncPipelineManager> _self;
+
+	// Idempotent; stops and joins all worker threads.
+	void shutdown()
+	{
+		if (_shutdown_done.exchange(true))
+			return;
+
 		{
 			std::unique_lock<std::shared_mutex> lock(_compile_lifecycle_mutex);
 			_stop = true;
@@ -1768,8 +1776,13 @@ public:
 
 		if (async_pipeline_debug_diagnostics)
 			log_async_pipeline_diagnostics("summary");
+	}
 
-		_device->Release();
+	std::shared_ptr<D3D12AsyncPipelineManager> shutdown_and_detach()
+	{
+		shutdown();
+		_device_proxy = nullptr;
+		return std::move(_self);
 	}
 
 	HRESULT create_graphics_pipeline_state(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, REFIID riid, void **pipeline_state)
@@ -1823,7 +1836,7 @@ public:
 		}
 
 		const uint64_t id = _next_proxy_id.fetch_add(1, std::memory_order_relaxed);
-		D3D12AsyncPipelineProxy *const proxy = new D3D12AsyncPipelineProxy(this, _device, fallback.get(), id);
+		D3D12AsyncPipelineProxy *const proxy = new D3D12AsyncPipelineProxy(weak_from_this(), _device, fallback.get(), id);
 
 		CompileJob job = {};
 		job.proxy = proxy;
@@ -1894,7 +1907,7 @@ public:
 		}
 
 		const uint64_t id = _next_proxy_id.fetch_add(1, std::memory_order_relaxed);
-		D3D12AsyncPipelineProxy *const proxy = new D3D12AsyncPipelineProxy(this, _device, fallback.get(), id);
+		D3D12AsyncPipelineProxy *const proxy = new D3D12AsyncPipelineProxy(weak_from_this(), _device, fallback.get(), id);
 
 		CompileJob job = {};
 		job.proxy = proxy;
@@ -1917,23 +1930,24 @@ public:
 		if (stream_desc == nullptr)
 			return E_INVALIDARG;
 
-		com_ptr<ID3D12Device2> device2;
-		const HRESULT device2_hr = _device->QueryInterface(&device2);
-		if (FAILED(device2_hr))
-			return device2_hr;
+		if (_device2 == nullptr)
+			return E_NOINTERFACE;
+
+		if (riid != __uuidof(ID3D12PipelineState) && riid != __uuidof(ID3D12PipelineState1))
+		{
+			increment_async_pipeline_diagnostic(g_async_pipeline_diagnostics.sync_unsupported_interface, 1);
+			return _device2->CreatePipelineState(stream_desc, riid, pipeline_state);
+		}
 
 		const AsyncPipelineShaderHashes stream_shader_hashes = get_shader_hashes(*stream_desc);
 
-		if (riid != __uuidof(ID3D12PipelineState))
+		if (riid == __uuidof(ID3D12PipelineState1))
 		{
 			increment_async_pipeline_diagnostic(g_async_pipeline_diagnostics.sync_unsupported_interface, 1);
-			const HRESULT hr = device2->CreatePipelineState(stream_desc, riid, pipeline_state);
-			if (SUCCEEDED(hr))
-				mark_shader_hashes_compiled(stream_shader_hashes);
-			return hr;
+			return create_pipeline_state_stream_with_events(*stream_desc, riid, pipeline_state, &stream_shader_hashes);
 		}
 		if (are_all_shader_hashes_compiled(stream_shader_hashes))
-			return create_pipeline_state_stream_with_events(*stream_desc, device2.get(), pipeline_state, &stream_shader_hashes);
+			return create_pipeline_state_stream_with_events(*stream_desc, riid, pipeline_state, &stream_shader_hashes);
 
 		D3D12_GRAPHICS_PIPELINE_STATE_DESC graphics_desc = {};
 		bool graphics_has_cached_pso = false;
@@ -1974,7 +1988,7 @@ public:
 			}
 
 			const uint64_t id = _next_proxy_id.fetch_add(1, std::memory_order_relaxed);
-			D3D12AsyncPipelineProxy *const proxy = new D3D12AsyncPipelineProxy(this, _device, fallback.get(), id);
+			D3D12AsyncPipelineProxy *const proxy = new D3D12AsyncPipelineProxy(weak_from_this(), _device, fallback.get(), id);
 			std::unique_ptr<CopiedPipelineStateStream> copied_stream_desc = std::make_unique<CopiedPipelineStateStream>(*stream_desc);
 			if (!copied_stream_desc->valid)
 			{
@@ -2032,7 +2046,7 @@ public:
 			}
 
 			const uint64_t id = _next_proxy_id.fetch_add(1, std::memory_order_relaxed);
-			D3D12AsyncPipelineProxy *const proxy = new D3D12AsyncPipelineProxy(this, _device, fallback.get(), id);
+			D3D12AsyncPipelineProxy *const proxy = new D3D12AsyncPipelineProxy(weak_from_this(), _device, fallback.get(), id);
 			std::unique_ptr<CopiedPipelineStateStream> copied_stream_desc = std::make_unique<CopiedPipelineStateStream>(*stream_desc);
 			if (!copied_stream_desc->valid)
 			{
@@ -2056,50 +2070,90 @@ public:
 		note_async_pipeline_unsupported_desc(graphics_unsupported_reason);
 
 sync_with_events:
-		return create_pipeline_state_stream_with_events(*stream_desc, device2.get(), pipeline_state, &stream_shader_hashes);
+		return create_pipeline_state_stream_with_events(*stream_desc, riid, pipeline_state, &stream_shader_hashes);
 	}
 
 private:
-	HRESULT create_graphics_pipeline_state_synchronously(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, REFIID riid, void **pipeline_state, const AsyncPipelineShaderHashes *shader_hashes = nullptr, D3D12PipelineCreationTiming *timing = nullptr)
+	template <typename Desc, typename CreateFn>
+	HRESULT create_pipeline_state_synchronously_impl(const Desc *desc, REFIID riid, void **pipeline_state, const AsyncPipelineShaderHashes *shader_hashes, D3D12PipelineCreationTiming *timing, D3D12PipelineCreationApi api, CreateFn &&create)
 	{
-		const HRESULT hr = invoke_timed_pipeline_creation(timing, D3D12PipelineCreationApi::graphics, [&]() {
-			return _device->CreateGraphicsPipelineState(desc, riid, pipeline_state);
+#if RESHADE_ADDON >= 2
+		if (riid == __uuidof(ID3D12PipelineState) || riid == __uuidof(ID3D12PipelineState1))
+		{
+			HRESULT event_hr = S_OK;
+			ID3D12PipelineState *event_pipeline = nullptr;
+			bool addon_override = false;
+			if (_device_proxy->invoke_create_and_init_pipeline_event(*desc, event_pipeline, event_hr, true, timing, &addon_override, _device2.get()))
+			{
+				if (SUCCEEDED(event_hr))
+				{
+					if (riid == __uuidof(ID3D12PipelineState))
+					{
+						*pipeline_state = event_pipeline;
+					}
+					else
+					{
+						event_hr = event_pipeline->QueryInterface(riid, pipeline_state);
+						event_pipeline->Release();
+					}
+					// Add-on replacement may compile modified shaders.
+					if (SUCCEEDED(event_hr) && !addon_override)
+						mark_shader_hashes_compiled(shader_hashes != nullptr ? *shader_hashes : get_shader_hashes(*desc));
+				}
+				return event_hr;
+			}
+		}
+#endif
+		const HRESULT hr = invoke_timed_pipeline_creation(timing, api, [&]() {
+			return create(desc, riid, pipeline_state);
 		});
 		if (SUCCEEDED(hr))
 			mark_shader_hashes_compiled(shader_hashes != nullptr ? *shader_hashes : get_shader_hashes(*desc));
 		return hr;
+	}
+
+	HRESULT create_graphics_pipeline_state_synchronously(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, REFIID riid, void **pipeline_state, const AsyncPipelineShaderHashes *shader_hashes = nullptr, D3D12PipelineCreationTiming *timing = nullptr)
+	{
+		return create_pipeline_state_synchronously_impl(desc, riid, pipeline_state, shader_hashes, timing, D3D12PipelineCreationApi::graphics,
+			[this](const D3D12_GRAPHICS_PIPELINE_STATE_DESC *d, REFIID r, void **p) { return _device->CreateGraphicsPipelineState(d, r, p); });
 	}
 
 	HRESULT create_compute_pipeline_state_synchronously(const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc, REFIID riid, void **pipeline_state, const AsyncPipelineShaderHashes *shader_hashes = nullptr, D3D12PipelineCreationTiming *timing = nullptr)
 	{
-		const HRESULT hr = invoke_timed_pipeline_creation(timing, D3D12PipelineCreationApi::compute, [&]() {
-			return _device->CreateComputePipelineState(desc, riid, pipeline_state);
-		});
-		if (SUCCEEDED(hr))
-			mark_shader_hashes_compiled(shader_hashes != nullptr ? *shader_hashes : get_shader_hashes(*desc));
-		return hr;
+		return create_pipeline_state_synchronously_impl(desc, riid, pipeline_state, shader_hashes, timing, D3D12PipelineCreationApi::compute,
+			[this](const D3D12_COMPUTE_PIPELINE_STATE_DESC *d, REFIID r, void **p) { return _device->CreateComputePipelineState(d, r, p); });
 	}
 
-	HRESULT create_pipeline_state_stream_with_events(const D3D12_PIPELINE_STATE_STREAM_DESC &stream_desc, ID3D12Device2 *device2, void **pipeline_state, const AsyncPipelineShaderHashes *shader_hashes = nullptr, D3D12PipelineCreationTiming *timing = nullptr)
+	HRESULT create_pipeline_state_stream_with_events(const D3D12_PIPELINE_STATE_STREAM_DESC &stream_desc, REFIID riid, void **pipeline_state, const AsyncPipelineShaderHashes *shader_hashes = nullptr, D3D12PipelineCreationTiming *timing = nullptr)
 	{
 		HRESULT hr = S_OK;
 #if RESHADE_ADDON >= 2
 		ID3D12PipelineState *event_pipeline = nullptr;
 		bool addon_override = false;
-		if (_device_proxy->invoke_create_and_init_pipeline_event(stream_desc, event_pipeline, hr, true, timing, &addon_override))
+		if (_device_proxy->invoke_create_and_init_pipeline_event(stream_desc, event_pipeline, hr, true, timing, &addon_override, _device2.get()))
 		{
 			if (SUCCEEDED(hr))
 			{
-				*pipeline_state = event_pipeline;
+				if (riid == __uuidof(ID3D12PipelineState))
+				{
+					*pipeline_state = event_pipeline;
+				}
+				else
+				{
+					hr = event_pipeline->QueryInterface(riid, pipeline_state);
+					event_pipeline->Release();
+				}
 				// Add-on replacement may compile modified shaders.
-				if (!addon_override)
+				if (SUCCEEDED(hr) && !addon_override)
 					mark_shader_hashes_compiled(shader_hashes != nullptr ? *shader_hashes : get_shader_hashes(stream_desc));
 			}
 			return hr;
 		}
 #endif
+		if (_device2 == nullptr)
+			return E_NOINTERFACE;
 		hr = invoke_timed_pipeline_creation(timing, D3D12PipelineCreationApi::stream, [&]() {
-			return device2->CreatePipelineState(&stream_desc, IID_PPV_ARGS(reinterpret_cast<ID3D12PipelineState **>(pipeline_state)));
+			return _device2->CreatePipelineState(&stream_desc, riid, pipeline_state);
 		});
 		if (SUCCEEDED(hr))
 			mark_shader_hashes_compiled(shader_hashes != nullptr ? *shader_hashes : get_shader_hashes(stream_desc));
@@ -2365,7 +2419,7 @@ private:
 		if constexpr (publish_fallback_pipelines_to_addons && allow_addons_to_modify_fallback_pipelines)
 		{
 			ID3D12PipelineState *event_pipeline = nullptr;
-			handled_by_addon_events = _device_proxy->invoke_create_and_init_pipeline_event(fallback_desc, event_pipeline, hr, true);
+			handled_by_addon_events = _device_proxy->invoke_create_and_init_pipeline_event(fallback_desc, event_pipeline, hr, true, nullptr, nullptr, _device2.get());
 			if (handled_by_addon_events && SUCCEEDED(hr))
 				created = com_ptr<ID3D12PipelineState>(event_pipeline, true);
 		}
@@ -2428,19 +2482,34 @@ private:
 	HRESULT get_or_create_mesh_fallback(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &source_desc, com_ptr<ID3D12PipelineState> &fallback)
 	{
 		assert(use_global_sentinel_fallback_pso);
-		std::lock_guard<std::mutex> lock(_mesh_fallback_mutex);
-		if (_mesh_fallback != nullptr)
 		{
-			increment_async_pipeline_diagnostic(g_async_pipeline_diagnostics.fallback_cache_hits);
-			fallback = _mesh_fallback;
-			return S_OK;
+			std::unique_lock<std::mutex> lock(_mesh_fallback_mutex);
+			_mesh_fallback_cv.wait(lock, [this]() { return _mesh_fallback_state != AsyncPipelineSentinelState::creating; });
+			if (_mesh_fallback_state == AsyncPipelineSentinelState::ready)
+			{
+				increment_async_pipeline_diagnostic(g_async_pipeline_diagnostics.fallback_cache_hits);
+				fallback = _mesh_fallback;
+				return S_OK;
+			}
+			_mesh_fallback_state = AsyncPipelineSentinelState::creating;
 		}
 		increment_async_pipeline_diagnostic(g_async_pipeline_diagnostics.fallback_cache_misses);
+
+		const auto reset_mesh_fallback_state = [this]() {
+			{
+				std::lock_guard<std::mutex> lock(_mesh_fallback_mutex);
+				_mesh_fallback_state = AsyncPipelineSentinelState::not_started;
+			}
+			_mesh_fallback_cv.notify_all();
+		};
 
 		com_ptr<ID3D12RootSignature> dummy_root_signature;
 		HRESULT hr = get_or_create_dummy_root_signature(dummy_root_signature);
 		if (FAILED(hr))
+		{
+			reset_mesh_fallback_state();
 			return hr;
+		}
 
 		D3D12_SHADER_BYTECODE ms = {}, ps = {};
 		ensure_mesh_fallback_shaders(ms, ps);
@@ -2502,22 +2571,52 @@ private:
 		stream.node_mask = source_desc.NodeMask;
 		stream.flags = D3D12_PIPELINE_STATE_FLAG_NONE;
 
-		com_ptr<ID3D12Device2> device2;
-		hr = _device->QueryInterface(&device2);
-		if (FAILED(hr))
-			return hr;
+		if (_device2 == nullptr)
+		{
+			reset_mesh_fallback_state();
+			return E_NOINTERFACE;
+		}
 
 		const D3D12_PIPELINE_STATE_STREAM_DESC stream_desc = { sizeof(stream), &stream };
 		com_ptr<ID3D12PipelineState> created;
-		hr = device2->CreatePipelineState(&stream_desc, IID_PPV_ARGS(&created));
+		bool handled_by_addon_events = false;
+#if RESHADE_ADDON >= 2
+		if constexpr (publish_fallback_pipelines_to_addons && allow_addons_to_modify_fallback_pipelines)
+		{
+			ID3D12PipelineState *event_pipeline = nullptr;
+			handled_by_addon_events = _device_proxy->invoke_create_and_init_pipeline_event(stream_desc, event_pipeline, hr, true, nullptr, nullptr, _device2.get());
+			if (handled_by_addon_events && SUCCEEDED(hr))
+				created = com_ptr<ID3D12PipelineState>(event_pipeline, true);
+		}
+#endif
+		if (!handled_by_addon_events)
+		{
+			hr = _device2->CreatePipelineState(&stream_desc, IID_PPV_ARGS(&created));
+#if RESHADE_ADDON >= 2
+			if constexpr (publish_fallback_pipelines_to_addons && !allow_addons_to_modify_fallback_pipelines)
+			{
+				if (SUCCEEDED(hr))
+				{
+					ID3D12PipelineState *event_pipeline = created.get();
+					_device_proxy->invoke_create_and_init_pipeline_event(stream_desc, event_pipeline, hr, false);
+				}
+			}
+#endif
+		}
 		if (FAILED(hr))
 		{
 			increment_async_pipeline_diagnostic(g_async_pipeline_diagnostics.fallback_creation_failures);
+			reset_mesh_fallback_state();
 			return hr;
 		}
 
-		_mesh_fallback = created;
-		fallback = _mesh_fallback;
+		{
+			std::lock_guard<std::mutex> lock(_mesh_fallback_mutex);
+			_mesh_fallback = created;
+			_mesh_fallback_state = AsyncPipelineSentinelState::ready;
+			fallback = _mesh_fallback;
+		}
+		_mesh_fallback_cv.notify_all();
 		increment_async_pipeline_diagnostic(g_async_pipeline_diagnostics.fallback_buckets_created);
 		if (async_pipeline_debug_diagnostics)
 			reshade::log::message(reshade::log::level::info, "[ASYNC] Async D3D12 PSO: created global mesh sentinel fallback PSO.");
@@ -2580,7 +2679,7 @@ private:
 		if constexpr (publish_fallback_pipelines_to_addons && allow_addons_to_modify_fallback_pipelines)
 		{
 			ID3D12PipelineState *event_pipeline = nullptr;
-			handled_by_addon_events = _device_proxy->invoke_create_and_init_pipeline_event(fallback_desc, event_pipeline, hr, true);
+			handled_by_addon_events = _device_proxy->invoke_create_and_init_pipeline_event(fallback_desc, event_pipeline, hr, true, nullptr, nullptr, _device2.get());
 			if (handled_by_addon_events && SUCCEEDED(hr))
 				created = com_ptr<ID3D12PipelineState>(event_pipeline, true);
 		}
@@ -3068,6 +3167,8 @@ private:
 				}
 				if (normal_dequeued)
 					break;
+				if (_stop.load(std::memory_order_acquire))
+					return;
 				std::this_thread::yield();
 			}
 			while (candidate->state.load(std::memory_order_acquire) == CompileJob::State::promoting)
@@ -3113,22 +3214,22 @@ private:
 #if RESHADE_ADDON >= 2
 			ID3D12PipelineState *event_pipeline = nullptr;
 			if (job->stream_desc != nullptr)
-				handled_by_addon_events = _device_proxy->invoke_create_and_init_pipeline_event(job->stream_desc->desc, event_pipeline, hr, true, nullptr, &addon_override);
+				handled_by_addon_events = _device_proxy->invoke_create_and_init_pipeline_event(job->stream_desc->desc, event_pipeline, hr, true, nullptr, &addon_override, _device2.get());
 			else if (job->graphics_desc != nullptr)
-				handled_by_addon_events = _device_proxy->invoke_create_and_init_pipeline_event(job->graphics_desc->desc, event_pipeline, hr, true, nullptr, &addon_override);
+				handled_by_addon_events = _device_proxy->invoke_create_and_init_pipeline_event(job->graphics_desc->desc, event_pipeline, hr, true, nullptr, &addon_override, _device2.get());
 			else if (job->compute_desc != nullptr)
-				handled_by_addon_events = _device_proxy->invoke_create_and_init_pipeline_event(job->compute_desc->desc, event_pipeline, hr, true, nullptr, &addon_override);
+				handled_by_addon_events = _device_proxy->invoke_create_and_init_pipeline_event(job->compute_desc->desc, event_pipeline, hr, true, nullptr, &addon_override, _device2.get());
 
 			if (handled_by_addon_events && SUCCEEDED(hr))
 				real = com_ptr<ID3D12PipelineState>(event_pipeline, true);
 #endif
 			if (!handled_by_addon_events && job->stream_desc != nullptr)
 			{
-				com_ptr<ID3D12Device2> device2;
-				hr = _device->QueryInterface(&device2);
-				if (SUCCEEDED(hr))
+				if (_device2 == nullptr)
+					hr = E_NOINTERFACE;
+				else
 					hr = invoke_timed_pipeline_creation(nullptr, D3D12PipelineCreationApi::stream, [&]() {
-						return device2->CreatePipelineState(&job->stream_desc->desc, IID_PPV_ARGS(&real));
+						return _device2->CreatePipelineState(&job->stream_desc->desc, IID_PPV_ARGS(&real));
 					});
 			}
 			else if (!handled_by_addon_events && job->graphics_desc != nullptr)
@@ -3240,6 +3341,8 @@ public:
 		job.object = pageable;
 		{
 			std::lock_guard<std::mutex> lock(_residency_queue_mutex);
+			if (_residency_stop)
+				return;
 			_residency_queue.push_back(std::move(job));
 		}
 		_residency_cv.notify_one();
@@ -3256,6 +3359,8 @@ public:
 		job.priority = priority;
 		{
 			std::lock_guard<std::mutex> lock(_residency_queue_mutex);
+			if (_residency_stop)
+				return;
 			_residency_queue.push_back(std::move(job));
 		}
 		_residency_cv.notify_one();
@@ -3287,9 +3392,8 @@ public:
 			else
 			{
 				const D3D12_RESIDENCY_PRIORITY priority = job.priority;
-				com_ptr<ID3D12Device1> device1;
-				if (SUCCEEDED(_device->QueryInterface(&device1)))
-					device1->SetResidencyPriority(1, &object, &priority);
+				if (_device1 != nullptr)
+					_device1->SetResidencyPriority(1, &object, &priority);
 			}
 		}
 	}
@@ -3400,7 +3504,12 @@ private:
 	AsyncPipelineSentinelState _global_fallback_state = AsyncPipelineSentinelState::not_started;
 	com_ptr<ID3D12PipelineState> _global_fallback;
 	AsyncPipelineFallbackNodeMap<GraphicsFallbackKey, com_ptr<ID3D12PipelineState>, GraphicsFallbackKeyHash> _fallback_cache;
+	std::atomic_bool _shutdown_done = false;
+	com_ptr<ID3D12Device1> _device1;
+	com_ptr<ID3D12Device2> _device2;
 	std::mutex _mesh_fallback_mutex;
+	std::condition_variable _mesh_fallback_cv;
+	AsyncPipelineSentinelState _mesh_fallback_state = AsyncPipelineSentinelState::not_started;
 	com_ptr<ID3D12PipelineState> _mesh_fallback;
 	std::mutex _compute_fallback_mutex;
 	std::condition_variable _compute_fallback_cv;
@@ -3425,28 +3534,31 @@ private:
 	std::thread _residency_worker;
 };
 
-static void enqueue_async_residency_make_resident(D3D12AsyncPipelineManager *manager, ID3D12Pageable *pageable)
+static void enqueue_async_residency_make_resident(const std::weak_ptr<D3D12AsyncPipelineManager> &weak_manager, ID3D12Pageable *pageable)
 {
-	if (manager != nullptr)
+	if (const auto manager = weak_manager.lock())
 		manager->enqueue_residency_make_resident(pageable);
 }
 
-static bool prioritize_async_compile_job(D3D12AsyncPipelineManager *manager, uint64_t id)
+static bool prioritize_async_compile_job(const std::weak_ptr<D3D12AsyncPipelineManager> &weak_manager, uint64_t id)
 {
-	if (manager != nullptr)
+	if (const auto manager = weak_manager.lock())
 		return manager->prioritize_compile_job(id);
 	return true;
 }
 
-static void enqueue_async_residency_priority(D3D12AsyncPipelineManager *manager, ID3D12Pageable *pageable, D3D12_RESIDENCY_PRIORITY priority)
+static void enqueue_async_residency_priority(const std::weak_ptr<D3D12AsyncPipelineManager> &weak_manager, ID3D12Pageable *pageable, D3D12_RESIDENCY_PRIORITY priority)
 {
-	if (manager != nullptr)
+	if (const auto manager = weak_manager.lock())
 		manager->enqueue_residency_priority(pageable, priority);
 }
 
 void destroy_d3d12_async_pipeline_manager(D3D12AsyncPipelineManager *manager)
 {
-	delete manager;
+	if (manager == nullptr)
+		return;
+	// Proxies only hold weak references, so the manager is released here unless a proxy is momentarily using it.
+	std::shared_ptr<D3D12AsyncPipelineManager> keep_alive = manager->shutdown_and_detach();
 }
 
 D3D12AsyncPipelineManager *create_d3d12_async_pipeline_manager(D3D12Device *device_proxy, ID3D12Device *device)
@@ -3455,7 +3567,9 @@ D3D12AsyncPipelineManager *create_d3d12_async_pipeline_manager(D3D12Device *devi
 		return nullptr;
 
 	load_async_pipeline_config();
-	return new D3D12AsyncPipelineManager(device_proxy, device);
+	auto manager = std::shared_ptr<D3D12AsyncPipelineManager>(new D3D12AsyncPipelineManager(device_proxy, device));
+	manager->_self = manager;
+	return manager.get();
 }
 
 HRESULT create_async_graphics_pipeline_state(D3D12AsyncPipelineManager *manager, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, REFIID riid, void **pipeline_state)

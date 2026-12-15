@@ -38,7 +38,9 @@ D3D12Device::D3D12Device(ID3D12Device *original) :
 	D3D12Device *const device_proxy = this;
 	_orig->SetPrivateData(__uuidof(D3D12Device), sizeof(device_proxy), &device_proxy);
 
+#if RESHADE_ADDON >= 2
 	_async_pipeline_manager = create_d3d12_async_pipeline_manager(this, _orig);
+#endif
 
 #if RESHADE_ADDON
 	reshade::load_addons();
@@ -369,11 +371,21 @@ HRESULT STDMETHODCALLTYPE D3D12Device::CreateGraphicsPipelineState(const D3D12_G
 	if (pDesc == nullptr)
 		return E_INVALIDARG;
 
-	HRESULT hr = ppPipelineState == nullptr ?
-		_orig->CreateGraphicsPipelineState(pDesc, riid, ppPipelineState) :
-		_async_pipeline_manager != nullptr ?
-			create_async_graphics_pipeline_state(_async_pipeline_manager, pDesc, riid, ppPipelineState) :
-			_orig->CreateGraphicsPipelineState(pDesc, riid, ppPipelineState);
+	HRESULT hr = S_OK;
+	if (_async_pipeline_manager != nullptr && ppPipelineState != nullptr)
+	{
+		hr = create_async_graphics_pipeline_state(_async_pipeline_manager, pDesc, riid, ppPipelineState);
+	}
+	else
+	{
+#if RESHADE_ADDON >= 2
+		if (_async_pipeline_manager != nullptr || ppPipelineState == nullptr || ( // This can happen when application only wants to validate input parameters
+			riid != __uuidof(ID3D12PipelineState) &&
+			riid != __uuidof(ID3D12PipelineState1)) ||
+			!invoke_create_and_init_pipeline_event(*pDesc, *reinterpret_cast<ID3D12PipelineState **>(ppPipelineState), hr, true))
+#endif
+			hr = _orig->CreateGraphicsPipelineState(pDesc, riid, ppPipelineState);
+	}
 
 	if (_async_pipeline_manager == nullptr && ppPipelineState != nullptr && FAILED(hr))
 		reshade::log::message(reshade::log::level::warning, "Sync D3D12 graphics PSO creation failed with error code %s (riid = %s).", reshade::log::hr_to_string(hr).c_str(), reshade::log::iid_to_string(riid).c_str());
@@ -392,11 +404,21 @@ HRESULT STDMETHODCALLTYPE D3D12Device::CreateComputePipelineState(const D3D12_CO
 	if (pDesc == nullptr)
 		return E_INVALIDARG;
 
-	HRESULT hr = ppPipelineState == nullptr ?
-		_orig->CreateComputePipelineState(pDesc, riid, ppPipelineState) :
-		_async_pipeline_manager != nullptr ?
-			create_async_compute_pipeline_state(_async_pipeline_manager, pDesc, riid, ppPipelineState) :
-			_orig->CreateComputePipelineState(pDesc, riid, ppPipelineState);
+	HRESULT hr = S_OK;
+	if (_async_pipeline_manager != nullptr && ppPipelineState != nullptr)
+	{
+		hr = create_async_compute_pipeline_state(_async_pipeline_manager, pDesc, riid, ppPipelineState);
+	}
+	else
+	{
+#if RESHADE_ADDON >= 2
+		if (_async_pipeline_manager != nullptr || ppPipelineState == nullptr || ( // This can happen when application only wants to validate input parameters
+			riid != __uuidof(ID3D12PipelineState) &&
+			riid != __uuidof(ID3D12PipelineState1)) ||
+			!invoke_create_and_init_pipeline_event(*pDesc, *reinterpret_cast<ID3D12PipelineState **>(ppPipelineState), hr, true))
+#endif
+			hr = _orig->CreateComputePipelineState(pDesc, riid, ppPipelineState);
+	}
 
 	if (_async_pipeline_manager == nullptr && ppPipelineState != nullptr && FAILED(hr))
 		reshade::log::message(reshade::log::level::warning, "Sync D3D12 compute PSO creation failed with error code %s (riid = %s).", reshade::log::hr_to_string(hr).c_str(), reshade::log::iid_to_string(riid).c_str());
@@ -1213,10 +1235,9 @@ HRESULT STDMETHODCALLTYPE D3D12Device::CreatePipelineLibrary(const void *pLibrar
 	if (SUCCEEDED(hr))
 	{
 #if RESHADE_ADDON >= 2
-		if (_async_pipeline_manager != nullptr ||
-			(ppPipelineLibrary != nullptr && (
+		if (ppPipelineLibrary != nullptr && (_async_pipeline_manager != nullptr ||
 			reshade::has_addon_event<reshade::addon_event::init_pipeline>() ||
-			reshade::has_addon_event<reshade::addon_event::destroy_pipeline>())))
+			reshade::has_addon_event<reshade::addon_event::destroy_pipeline>()))
 		{
 			if (const auto pipeline_library_proxy = D3D12PipelineLibrary::wrap(this, static_cast<IUnknown *>(*ppPipelineLibrary), riid))
 			{
@@ -1271,14 +1292,20 @@ HRESULT STDMETHODCALLTYPE D3D12Device::CreatePipelineState(const D3D12_PIPELINE_
 		note_async_pipeline_state_stream_create(riid);
 
 	HRESULT hr = S_OK;
-	const bool sync_creation = _async_pipeline_manager == nullptr || ppPipelineState == nullptr || (riid != __uuidof(ID3D12PipelineState) && riid != __uuidof(ID3D12PipelineState1));
-	if (sync_creation)
+	const bool async_creation = _async_pipeline_manager != nullptr && ppPipelineState != nullptr && (riid == __uuidof(ID3D12PipelineState) || riid == __uuidof(ID3D12PipelineState1));
+	if (async_creation)
 	{
-		hr = static_cast<ID3D12Device2 *>(_orig)->CreatePipelineState(pDesc, riid, ppPipelineState);
+		hr = create_async_pipeline_state_stream(_async_pipeline_manager, pDesc, riid, ppPipelineState);
 	}
 	else
 	{
-		hr = create_async_pipeline_state_stream(_async_pipeline_manager, pDesc, riid, ppPipelineState);
+#if RESHADE_ADDON >= 2
+		if (_async_pipeline_manager != nullptr || ppPipelineState == nullptr || ( // This can happen when application only wants to validate input parameters
+			riid != __uuidof(ID3D12PipelineState) &&
+			riid != __uuidof(ID3D12PipelineState1)) ||
+			!invoke_create_and_init_pipeline_event(*pDesc, *reinterpret_cast<ID3D12PipelineState **>(ppPipelineState), hr, true))
+#endif
+			hr = static_cast<ID3D12Device2 *>(_orig)->CreatePipelineState(pDesc, riid, ppPipelineState);
 	}
 
 	if (_async_pipeline_manager == nullptr && ppPipelineState != nullptr && FAILED(hr))
@@ -3087,7 +3114,7 @@ bool D3D12Device::invoke_create_and_init_pipeline_event(const D3D12_STATE_OBJECT
 
 	return true;
 }
-bool D3D12Device::invoke_create_and_init_pipeline_event(const D3D12_PIPELINE_STATE_STREAM_DESC &internal_desc, ID3D12PipelineState *&d3d_pipeline, HRESULT &hr, bool with_create_pipeline, D3D12PipelineCreationTiming *timing, bool *addon_override)
+bool D3D12Device::invoke_create_and_init_pipeline_event(const D3D12_PIPELINE_STATE_STREAM_DESC &internal_desc, ID3D12PipelineState *&d3d_pipeline, HRESULT &hr, bool with_create_pipeline, D3D12PipelineCreationTiming *timing, bool *addon_override, ID3D12Device2 *device2)
 {
 	if (timing != nullptr)
 		*timing = {};
@@ -3305,20 +3332,25 @@ bool D3D12Device::invoke_create_and_init_pipeline_event(const D3D12_PIPELINE_STA
 		}
 		else
 		{
-			if (!check_and_upgrade_interface(__uuidof(ID3D12Device2)))
-				return false;
+			ID3D12Device2 *target_device2 = device2;
+			if (target_device2 == nullptr)
+			{
+				if (!check_and_upgrade_interface(__uuidof(ID3D12Device2)))
+					return false;
+				target_device2 = static_cast<ID3D12Device2 *>(_orig);
+			}
 
 			if (timing != nullptr)
 			{
 				const auto create_start = std::chrono::steady_clock::now();
-				hr = static_cast<ID3D12Device2 *>(_orig)->CreatePipelineState(&internal_desc, IID_PPV_ARGS(&d3d_pipeline));
+				hr = target_device2->CreatePipelineState(&internal_desc, IID_PPV_ARGS(&d3d_pipeline));
 				timing->duration_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - create_start).count());
 				timing->api = D3D12PipelineCreationApi::stream;
 				timing->available = true;
 			}
 			else
 			{
-				hr = static_cast<ID3D12Device2 *>(_orig)->CreatePipelineState(&internal_desc, IID_PPV_ARGS(&d3d_pipeline));
+				hr = target_device2->CreatePipelineState(&internal_desc, IID_PPV_ARGS(&d3d_pipeline));
 			}
 		}
 	}
@@ -3342,7 +3374,7 @@ bool D3D12Device::invoke_create_and_init_pipeline_event(const D3D12_PIPELINE_STA
 
 	return true;
 }
-bool D3D12Device::invoke_create_and_init_pipeline_event(const D3D12_COMPUTE_PIPELINE_STATE_DESC &internal_desc, ID3D12PipelineState *&d3d_pipeline, HRESULT &hr, bool with_create_pipeline, D3D12PipelineCreationTiming *timing, bool *addon_override)
+bool D3D12Device::invoke_create_and_init_pipeline_event(const D3D12_COMPUTE_PIPELINE_STATE_DESC &internal_desc, ID3D12PipelineState *&d3d_pipeline, HRESULT &hr, bool with_create_pipeline, D3D12PipelineCreationTiming *timing, bool *addon_override, ID3D12Device2 *device2)
 {
 	struct
 	{
@@ -3361,9 +3393,9 @@ bool D3D12Device::invoke_create_and_init_pipeline_event(const D3D12_COMPUTE_PIPE
 		{ internal_desc.Flags }
 	};
 
-	return invoke_create_and_init_pipeline_event(D3D12_PIPELINE_STATE_STREAM_DESC { sizeof(stream_data), &stream_data }, d3d_pipeline, hr, with_create_pipeline, timing, addon_override);
+	return invoke_create_and_init_pipeline_event(D3D12_PIPELINE_STATE_STREAM_DESC { sizeof(stream_data), &stream_data }, d3d_pipeline, hr, with_create_pipeline, timing, addon_override, device2);
 }
-bool D3D12Device::invoke_create_and_init_pipeline_event(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &internal_desc, ID3D12PipelineState *&d3d_pipeline, HRESULT &hr, bool with_create_pipeline, D3D12PipelineCreationTiming *timing, bool *addon_override)
+bool D3D12Device::invoke_create_and_init_pipeline_event(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &internal_desc, ID3D12PipelineState *&d3d_pipeline, HRESULT &hr, bool with_create_pipeline, D3D12PipelineCreationTiming *timing, bool *addon_override, ID3D12Device2 *device2)
 {
 	struct
 	{
@@ -3412,7 +3444,7 @@ bool D3D12Device::invoke_create_and_init_pipeline_event(const D3D12_GRAPHICS_PIP
 		{ internal_desc.Flags }
 	};
 
-	return invoke_create_and_init_pipeline_event(D3D12_PIPELINE_STATE_STREAM_DESC { sizeof(stream_data), &stream_data }, d3d_pipeline, hr, with_create_pipeline, timing, addon_override);
+	return invoke_create_and_init_pipeline_event(D3D12_PIPELINE_STATE_STREAM_DESC { sizeof(stream_data), &stream_data }, d3d_pipeline, hr, with_create_pipeline, timing, addon_override, device2);
 }
 
 bool D3D12Device::invoke_create_and_init_pipeline_layout_event(UINT node_mask, const void *blob, size_t blob_size, ID3D12RootSignature *&root_signature, HRESULT &hr)

@@ -125,7 +125,8 @@ but fallback handles are never exposed as command-list bindings.
 ## Cached pipelines and pipeline libraries
 
 - With `[ASYNC] WaitForCachedBlob=1` (default), `GetCachedBlob` waits for the real
-  PSO and returns its driver-generated blob. It does not reprioritize the job.
+  PSO and returns its driver-generated blob. If the real PSO is not yet published, it
+  first promotes the job to the urgent queue (before taking `_real_mutex`) so the wait is short.
 - Terminal creation failure or shutdown cancellation wakes waiters with the
   recorded failure.
 - With `WaitForCachedBlob=0`, legacy experimental behavior may forward to the

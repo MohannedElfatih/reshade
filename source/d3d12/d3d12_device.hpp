@@ -202,9 +202,9 @@ private:
 #endif
 #if RESHADE_ADDON >= 2
 	bool invoke_create_and_init_pipeline_event(const D3D12_STATE_OBJECT_DESC &desc, ID3D12StateObject *existing_state_object, ID3D12StateObject *&state_object, HRESULT &hr);
-	bool invoke_create_and_init_pipeline_event(const D3D12_PIPELINE_STATE_STREAM_DESC &desc, ID3D12PipelineState *&pipeline, HRESULT &hr, bool with_create_pipeline, D3D12PipelineCreationTiming *timing = nullptr, bool *addon_override = nullptr);
-	bool invoke_create_and_init_pipeline_event(const D3D12_COMPUTE_PIPELINE_STATE_DESC &desc, ID3D12PipelineState *&pipeline, HRESULT &hr, bool with_create_pipeline, D3D12PipelineCreationTiming *timing = nullptr, bool *addon_override = nullptr);
-	bool invoke_create_and_init_pipeline_event(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc, ID3D12PipelineState *&pipeline, HRESULT &hr, bool with_create_pipeline, D3D12PipelineCreationTiming *timing = nullptr, bool *addon_override = nullptr);
+	bool invoke_create_and_init_pipeline_event(const D3D12_PIPELINE_STATE_STREAM_DESC &desc, ID3D12PipelineState *&pipeline, HRESULT &hr, bool with_create_pipeline, D3D12PipelineCreationTiming *timing = nullptr, bool *addon_override = nullptr, ID3D12Device2 *device2 = nullptr);
+	bool invoke_create_and_init_pipeline_event(const D3D12_COMPUTE_PIPELINE_STATE_DESC &desc, ID3D12PipelineState *&pipeline, HRESULT &hr, bool with_create_pipeline, D3D12PipelineCreationTiming *timing = nullptr, bool *addon_override = nullptr, ID3D12Device2 *device2 = nullptr);
+	bool invoke_create_and_init_pipeline_event(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc, ID3D12PipelineState *&pipeline, HRESULT &hr, bool with_create_pipeline, D3D12PipelineCreationTiming *timing = nullptr, bool *addon_override = nullptr, ID3D12Device2 *device2 = nullptr);
 	bool invoke_create_and_init_pipeline_layout_event(UINT node_mask, const void *blob, size_t blob_size, ID3D12RootSignature *&root_signature, HRESULT &hr);
 #endif
 
