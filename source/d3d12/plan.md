@@ -203,3 +203,24 @@ contention. Debug-off queue operations avoid diagnostic clock reads.
   promotion, command suppression, and add-on command events.
 - `../../deps/concurrentqueue` — lock-free queues and lightweight semaphores.
 - `../../deps/parallel-hashmap` — synchronized sharded registries and caches.
+## Fallback kind, sentinel desc, and compute heuristics
+
+- **Fallback kind:** each proxy stores a 1-byte `D3D12AsyncPipelineFallbackKind`
+  (`graphics`, `compute`, `mesh`). `resolve_async_pipeline_state*` reports `none`
+  for real or non-proxy PSOs, so `ExecuteIndirect` and other consumers can
+  classify the fallback bound without extra locks.
+- **Canonical sentinel graphics fallback:** with `Sentinel=1` the shared graphics
+  fallback uses a fixed minimal desc (no depth, triangle topology, zero render
+  targets, unknown RTV/DSV formats, `NodeMask=0`) instead of inheriting from the
+  first source desc. Keyed mode (`Sentinel=0`) still copies from the key.
+  `FallbackMode=1` should only be used with `Sentinel=0`.
+- **DXBC/DXIL compute heuristic:** `inspect_shader_container` does a bounds-checked,
+  allocation-free single pass over the chunk directory (`DXIL`/`SHEX`/`SHDR` code
+  size, `SFI0` feature flags, `STAT` counters). Compute shaders are compiled
+  synchronously when true code size is within the threshold or `STAT` shows a
+  trivial shader (<=128 instructions, no dynamic flow); inline ray tracing
+  (`SFI0` tier 1.1) always stays async.
+- **Debug=1 timing log:** with `Debug=1`, sync and async compute PSO creation emit
+  an `[ASYNC]` line (path, sizes, dxil, sfi0, inst, dyn_flow, duration_ms,
+  addon_override) to calibrate the threshold. With `Debug=0` no timing struct is
+  passed, so no clock is read and nothing is formatted.

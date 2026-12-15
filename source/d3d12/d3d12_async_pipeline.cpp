@@ -33,8 +33,8 @@
 //   EnableMiniDump=0		Write an exception minidump beside ReShade.ini (handled in 'dll_main.cpp').
 //   Debug=0				Enable detailed async-PSO diagnostic logging.
 //   Sentinel=1				Use a shared sentinel fallback PSO; set to 0 for keyed fallback PSOs (Unique fallbacks based on root signature, slower but could be more stable).
-//   FallbackMode=0			Pending fallback command behavior: 0 = skip all, 1 = allow all, 2 = skip non-dispatches, 3 = skip dispatches only.
-//   ComputeShaderBytecodeThreshold=0	Compile compute shaders at or below this size in KiB synchronously; set to 0 (default) to use the default of 10 KiB; only applies when SafeMode=1.
+//   FallbackMode=0			Pending fallback command behavior: 0 = skip all, 1 = allow all, 2 = skip non-dispatches, 3 = skip dispatches only. FallbackMode=1 (allow all) should only be used with Sentinel=0.
+//   ComputeShaderBytecodeThreshold=0	Compile compute shaders at or below this size in KiB synchronously; set to 0 (default) to use the default of 10 KiB; only applies when SafeMode=1. Measures actual DXIL/SHEX code size (excluding debug/reflection metadata) and respects SFI0/STAT.
 //   SafeMode=1				Set to 1 to create rare geometry-producing PSOs (geometry/tessellation/stream-output/mesh) synchronously and enable ComputeShaderBytecodeThreshold logic.
 //   WaitForCachedBlob=1	Wait for the real PSO before returning cached pipeline data (Should always be on, but can be disabled for testing).
 
@@ -332,8 +332,8 @@ struct AsyncDeferredPipelineStore
 class DECLSPEC_UUID("8F4A52A3-B932-4FE2-9F6F-18D62D98D6D4") D3D12AsyncPipelineProxy final : public ID3D12PipelineState
 {
 public:
-	D3D12AsyncPipelineProxy(std::weak_ptr<D3D12AsyncPipelineManager> manager, ID3D12Device *device, ID3D12PipelineState *fallback, uint64_t id) :
-		_manager(std::move(manager)), _device(device), _fallback(fallback), _current(fallback), _id(id)
+	D3D12AsyncPipelineProxy(std::weak_ptr<D3D12AsyncPipelineManager> manager, ID3D12Device *device, ID3D12PipelineState *fallback, uint64_t id, D3D12AsyncPipelineFallbackKind fallback_kind) :
+		_manager(std::move(manager)), _device(device), _fallback(fallback), _current(fallback), _id(id), _fallback_kind(fallback_kind)
 	{
 		assert(_device != nullptr && _fallback != nullptr);
 		_device->AddRef();
@@ -588,10 +588,10 @@ public:
 		increment_async_pipeline_diagnostic(g_async_pipeline_diagnostics.deferred_store_queued, 1);
 		return E_INVALIDARG;
 	}
-	ID3D12PipelineState *current_native_for_bind(bool *resolved_to_fallback = nullptr)
+	ID3D12PipelineState *current_native_for_bind(D3D12AsyncPipelineFallbackKind *fallback_kind = nullptr)
 	{
-		if (resolved_to_fallback != nullptr)
-			*resolved_to_fallback = false;
+		if (fallback_kind != nullptr)
+			*fallback_kind = D3D12AsyncPipelineFallbackKind::none;
 
 		ID3D12PipelineState *const native = current_native();
 		increment_async_pipeline_diagnostic(g_async_pipeline_diagnostics.proxy_resolves, 1);
@@ -601,8 +601,8 @@ public:
 		}
 		else
 		{
-			if (resolved_to_fallback != nullptr)
-				*resolved_to_fallback = true;
+			if (fallback_kind != nullptr)
+				*fallback_kind = _fallback_kind;
 			increment_async_pipeline_diagnostic(g_async_pipeline_diagnostics.pending_proxy_binds, 1);
 			if (!_compile_priority_requested.exchange(true, std::memory_order_relaxed) && !prioritize_async_compile_job(_manager, _id))
 				_compile_priority_requested.store(false, std::memory_order_relaxed);
@@ -798,6 +798,7 @@ private:
 	std::atomic<ID3D12PipelineState *> _published_real = nullptr;
 	std::atomic_bool _compile_priority_requested = false;
 	uint64_t _id = 0;
+	D3D12AsyncPipelineFallbackKind _fallback_kind = D3D12AsyncPipelineFallbackKind::graphics;
 	mutable std::mutex _real_mutex;
 	std::condition_variable _real_cv;
 	HRESULT _compile_result = E_PENDING;
@@ -1289,6 +1290,141 @@ static HRESULT invoke_timed_pipeline_creation(D3D12PipelineCreationTiming *timin
 	timing->api = api;
 	timing->available = true;
 	return hr;
+}
+
+struct AsyncShaderContainerInfo
+{
+	bool is_dxil = false;
+	bool has_code_size = false;
+	bool has_feature_flags = false;
+	bool has_stat = false;
+	uint32_t code_bytes = 0;
+	uint32_t instruction_count = 0;
+	uint32_t temp_register_count = 0;
+	uint32_t dynamic_flow_control_count = 0;
+	uint64_t feature_flags = 0;
+};
+
+#ifdef D3D_SHADER_FEATURE_RAYTRACING_TIER_1_1
+constexpr uint64_t shader_feature_raytracing_tier_1_1 = D3D_SHADER_FEATURE_RAYTRACING_TIER_1_1;
+#else
+constexpr uint64_t shader_feature_raytracing_tier_1_1 = 0x100000ull;
+#endif
+
+// Strict bounds-checked single pass over the DXBC/DXIL chunk directory; no allocations.
+static AsyncShaderContainerInfo inspect_shader_container(const D3D12_SHADER_BYTECODE &bytecode)
+{
+	constexpr uint32_t tag_dxbc = uint32_t('D') | (uint32_t('X') << 8) | (uint32_t('B') << 16) | (uint32_t('C') << 24);
+	constexpr uint32_t tag_dxil = uint32_t('D') | (uint32_t('X') << 8) | (uint32_t('I') << 16) | (uint32_t('L') << 24);
+	constexpr uint32_t tag_shex = uint32_t('S') | (uint32_t('H') << 8) | (uint32_t('E') << 16) | (uint32_t('X') << 24);
+	constexpr uint32_t tag_shdr = uint32_t('S') | (uint32_t('H') << 8) | (uint32_t('D') << 16) | (uint32_t('R') << 24);
+	constexpr uint32_t tag_sfi0 = uint32_t('S') | (uint32_t('F') << 8) | (uint32_t('I') << 16) | (uint32_t('0') << 24);
+	constexpr uint32_t tag_stat = uint32_t('S') | (uint32_t('T') << 8) | (uint32_t('A') << 16) | (uint32_t('T') << 24);
+
+	AsyncShaderContainerInfo info;
+	if (bytecode.pShaderBytecode == nullptr || bytecode.BytecodeLength < sizeof(uint32_t) * 8)
+		return info;
+
+	const uint8_t *const bytes = static_cast<const uint8_t *>(bytecode.pShaderBytecode);
+	const uint64_t length = bytecode.BytecodeLength;
+	uint32_t header[8];
+	std::memcpy(header, bytes, sizeof(header));
+	if (header[0] != tag_dxbc || header[5] != 1 || static_cast<uint64_t>(header[6]) != length)
+		return info;
+
+	const uint32_t chunk_count = header[7];
+	if (chunk_count > (length - sizeof(header)) / sizeof(uint32_t))
+		return info;
+
+	for (uint32_t i = 0; i < chunk_count; ++i)
+	{
+		uint32_t offset;
+		std::memcpy(&offset, bytes + sizeof(header) + static_cast<size_t>(i) * sizeof(uint32_t), sizeof(offset));
+		if (offset > length || length - offset < 8)
+			continue;
+
+		uint32_t tag, chunk_size;
+		std::memcpy(&tag, bytes + offset, sizeof(tag));
+		std::memcpy(&chunk_size, bytes + offset + 4, sizeof(chunk_size));
+		if (chunk_size > length - offset - 8)
+			continue;
+
+		const uint8_t *const payload = bytes + offset + 8;
+		if (tag == tag_dxil)
+		{
+			info.is_dxil = true;
+			info.has_code_size = true;
+			info.code_bytes = chunk_size;
+			if (chunk_size >= 24)
+			{
+				uint32_t magic, bitcode_size;
+				std::memcpy(&magic, payload + 8, sizeof(magic));
+				std::memcpy(&bitcode_size, payload + 20, sizeof(bitcode_size));
+				if (magic == tag_dxil && bitcode_size != 0 && bitcode_size <= chunk_size - 8)
+					info.code_bytes = bitcode_size;
+			}
+		}
+		else if (tag == tag_shex || tag == tag_shdr)
+		{
+			info.has_code_size = true;
+			info.code_bytes = chunk_size;
+		}
+		else if (tag == tag_sfi0 && chunk_size >= 8)
+		{
+			info.has_feature_flags = true;
+			std::memcpy(&info.feature_flags, payload, sizeof(info.feature_flags));
+		}
+		else if (tag == tag_stat && chunk_size >= 36)
+		{
+			info.has_stat = true;
+			std::memcpy(&info.instruction_count, payload, sizeof(uint32_t));
+			std::memcpy(&info.temp_register_count, payload + 4, sizeof(uint32_t));
+			std::memcpy(&info.dynamic_flow_control_count, payload + 32, sizeof(uint32_t));
+		}
+	}
+	if (info.is_dxil)
+	{
+		// In DXIL containers, STAT holds a DXIL reflection program rather than the legacy DXBC stats struct.
+		info.has_stat = false;
+		info.instruction_count = 0;
+		info.temp_register_count = 0;
+		info.dynamic_flow_control_count = 0;
+	}
+	return info;
+}
+
+static bool should_compile_compute_shader_synchronously(const D3D12_SHADER_BYTECODE &cs, AsyncShaderContainerInfo &info, const char *&sync_reason)
+{
+	if (async_compute_shader_bytecode_threshold == 0)
+		return false;
+
+	info = inspect_shader_container(cs);
+	// Inline ray tracing is heavy even when the shader is small.
+	if (info.has_feature_flags && (info.feature_flags & shader_feature_raytracing_tier_1_1) != 0)
+		return false;
+
+	const uint64_t effective_code_bytes = info.has_code_size ? info.code_bytes : static_cast<uint64_t>(cs.BytecodeLength);
+	if (effective_code_bytes <= async_compute_shader_bytecode_threshold)
+	{
+		sync_reason = "compute shader code size not over async threshold";
+		return true;
+	}
+	if (info.has_stat && info.instruction_count <= 128 && info.dynamic_flow_control_count == 0)
+	{
+		sync_reason = "compute shader STAT is simple (<=128 inst, no dynamic flow)";
+		return true;
+	}
+	return false;
+}
+
+static void log_compute_creation_timing(const char *path, size_t total_bytes, const AsyncShaderContainerInfo &info, const D3D12PipelineCreationTiming &timing)
+{
+	if (!timing.available)
+		return;
+	reshade::log::message(reshade::log::level::info, "[ASYNC] Compute PSO timing: path=%s total_bytes=%zu code_bytes=%u dxil=%u sfi0=0x%llx inst=%u dyn_flow=%u duration_ms=%.3f addon_override=%u.",
+		path, total_bytes, info.has_code_size ? info.code_bytes : static_cast<uint32_t>(total_bytes), info.is_dxil ? 1u : 0u,
+		static_cast<unsigned long long>(info.feature_flags), info.instruction_count, info.dynamic_flow_control_count,
+		static_cast<double>(timing.duration_us) / 1000.0, timing.addon_override ? 1u : 0u);
 }
 
 static D3D12_BLEND_DESC make_default_blend_desc()
@@ -1836,7 +1972,7 @@ public:
 		}
 
 		const uint64_t id = _next_proxy_id.fetch_add(1, std::memory_order_relaxed);
-		D3D12AsyncPipelineProxy *const proxy = new D3D12AsyncPipelineProxy(weak_from_this(), _device, fallback.get(), id);
+		D3D12AsyncPipelineProxy *const proxy = new D3D12AsyncPipelineProxy(weak_from_this(), _device, fallback.get(), id, D3D12AsyncPipelineFallbackKind::graphics);
 
 		CompileJob job = {};
 		job.proxy = proxy;
@@ -1878,12 +2014,19 @@ public:
 		if (are_all_shader_hashes_compiled(shader_hashes))
 			return create_compute_pipeline_state_synchronously(desc, riid, pipeline_state, &shader_hashes);
 
-		if (async_compute_shader_bytecode_threshold != 0 && desc->CS.BytecodeLength <= async_compute_shader_bytecode_threshold)
+		AsyncShaderContainerInfo shader_info;
+		const char *sync_reason = "none";
+		if (should_compile_compute_shader_synchronously(desc->CS, shader_info, sync_reason))
 		{
 			if (async_pipeline_debug_diagnostics)
-				reshade::log::message(reshade::log::level::info, "[ASYNC] Async D3D12 PSO: compute shader bytecode size=%zu bytes is below threshold=%llu bytes.", desc->CS.BytecodeLength, static_cast<unsigned long long>(async_compute_shader_bytecode_threshold));
-			note_async_pipeline_unsupported_desc("compute shader bytecode not over async threshold");
-			return create_compute_pipeline_state_synchronously(desc, riid, pipeline_state, &shader_hashes);
+				reshade::log::message(reshade::log::level::info, "[ASYNC] Async D3D12 PSO: %s (size=%zu bytes, threshold=%llu bytes).", sync_reason, desc->CS.BytecodeLength, static_cast<unsigned long long>(async_compute_shader_bytecode_threshold));
+			note_async_pipeline_unsupported_desc(sync_reason);
+			D3D12PipelineCreationTiming timing = {};
+			D3D12PipelineCreationTiming *const timing_ptr = async_pipeline_debug_diagnostics ? &timing : nullptr;
+			const HRESULT sync_hr = create_compute_pipeline_state_synchronously(desc, riid, pipeline_state, &shader_hashes, timing_ptr);
+			if (timing_ptr != nullptr)
+				log_compute_creation_timing("sync", desc->CS.BytecodeLength, shader_info, timing);
+			return sync_hr;
 		}
 		const uint64_t compute_shaders_over_threshold = increment_async_pipeline_diagnostic(g_async_pipeline_diagnostics.compute_shaders_over_threshold, 1);
 		if (should_log_periodic(compute_shaders_over_threshold))
@@ -1907,12 +2050,15 @@ public:
 		}
 
 		const uint64_t id = _next_proxy_id.fetch_add(1, std::memory_order_relaxed);
-		D3D12AsyncPipelineProxy *const proxy = new D3D12AsyncPipelineProxy(weak_from_this(), _device, fallback.get(), id);
+		D3D12AsyncPipelineProxy *const proxy = new D3D12AsyncPipelineProxy(weak_from_this(), _device, fallback.get(), id, D3D12AsyncPipelineFallbackKind::compute);
 
 		CompileJob job = {};
 		job.proxy = proxy;
 		job.compute_desc = std::make_unique<CopiedComputePipelineDesc>(working_desc);
 		job.shader_hashes = shader_hashes;
+		job.is_compute_job = true;
+		job.compute_shader_total_bytes = desc->CS.BytecodeLength;
+		job.compute_shader_info = async_pipeline_debug_diagnostics && !shader_info.has_code_size ? inspect_shader_container(desc->CS) : shader_info;
 		job.id = id;
 		enqueue_compile_job(std::move(job));
 
@@ -1988,7 +2134,7 @@ public:
 			}
 
 			const uint64_t id = _next_proxy_id.fetch_add(1, std::memory_order_relaxed);
-			D3D12AsyncPipelineProxy *const proxy = new D3D12AsyncPipelineProxy(weak_from_this(), _device, fallback.get(), id);
+			D3D12AsyncPipelineProxy *const proxy = new D3D12AsyncPipelineProxy(weak_from_this(), _device, fallback.get(), id, graphics_has_mesh_shader ? D3D12AsyncPipelineFallbackKind::mesh : D3D12AsyncPipelineFallbackKind::graphics);
 			std::unique_ptr<CopiedPipelineStateStream> copied_stream_desc = std::make_unique<CopiedPipelineStateStream>(*stream_desc);
 			if (!copied_stream_desc->valid)
 			{
@@ -2016,12 +2162,19 @@ public:
 				note_async_pipeline_unsupported_desc("compute stream async fallback disabled");
 				goto sync_with_events;
 			}
-			if (async_compute_shader_bytecode_threshold != 0 && compute_desc.CS.BytecodeLength <= async_compute_shader_bytecode_threshold)
+			AsyncShaderContainerInfo shader_info;
+			const char *sync_reason = "none";
+			if (should_compile_compute_shader_synchronously(compute_desc.CS, shader_info, sync_reason))
 			{
 				if (async_pipeline_debug_diagnostics)
-					reshade::log::message(reshade::log::level::info, "[ASYNC] Async D3D12 PSO: compute stream shader bytecode size=%zu bytes is below threshold=%llu bytes.", compute_desc.CS.BytecodeLength, static_cast<unsigned long long>(async_compute_shader_bytecode_threshold));
-				note_async_pipeline_unsupported_desc("compute stream shader bytecode not over async threshold");
-				goto sync_with_events;
+					reshade::log::message(reshade::log::level::info, "[ASYNC] Async D3D12 PSO: compute stream: %s (size=%zu bytes, threshold=%llu bytes).", sync_reason, compute_desc.CS.BytecodeLength, static_cast<unsigned long long>(async_compute_shader_bytecode_threshold));
+				note_async_pipeline_unsupported_desc(sync_reason);
+				D3D12PipelineCreationTiming timing = {};
+				D3D12PipelineCreationTiming *const timing_ptr = async_pipeline_debug_diagnostics ? &timing : nullptr;
+				const HRESULT sync_hr = create_pipeline_state_stream_with_events(*stream_desc, riid, pipeline_state, &stream_shader_hashes, timing_ptr);
+				if (timing_ptr != nullptr)
+					log_compute_creation_timing("sync", compute_desc.CS.BytecodeLength, shader_info, timing);
+				return sync_hr;
 			}
 			const uint64_t compute_shaders_over_threshold = increment_async_pipeline_diagnostic(g_async_pipeline_diagnostics.compute_shaders_over_threshold, 1);
 			if (should_log_periodic(compute_shaders_over_threshold))
@@ -2046,7 +2199,7 @@ public:
 			}
 
 			const uint64_t id = _next_proxy_id.fetch_add(1, std::memory_order_relaxed);
-			D3D12AsyncPipelineProxy *const proxy = new D3D12AsyncPipelineProxy(weak_from_this(), _device, fallback.get(), id);
+			D3D12AsyncPipelineProxy *const proxy = new D3D12AsyncPipelineProxy(weak_from_this(), _device, fallback.get(), id, D3D12AsyncPipelineFallbackKind::compute);
 			std::unique_ptr<CopiedPipelineStateStream> copied_stream_desc = std::make_unique<CopiedPipelineStateStream>(*stream_desc);
 			if (!copied_stream_desc->valid)
 			{
@@ -2059,6 +2212,9 @@ public:
 			job.proxy = proxy;
 			job.stream_desc = std::move(copied_stream_desc);
 			job.shader_hashes = stream_shader_hashes;
+			job.is_compute_job = true;
+			job.compute_shader_total_bytes = compute_desc.CS.BytecodeLength;
+			job.compute_shader_info = async_pipeline_debug_diagnostics && !shader_info.has_code_size ? inspect_shader_container(compute_desc.CS) : shader_info;
 			job.id = id;
 			enqueue_compile_job(std::move(job));
 
@@ -2176,6 +2332,9 @@ private:
 		std::unique_ptr<CopiedComputePipelineDesc> compute_desc;
 		std::unique_ptr<CopiedPipelineStateStream> stream_desc;
 		AsyncPipelineShaderHashes shader_hashes;
+		AsyncShaderContainerInfo compute_shader_info;
+		size_t compute_shader_total_bytes = 0;
+		bool is_compute_job = false;
 		uint64_t id = 0;
 		std::atomic<State> state { State::queued };
 	};
@@ -2396,7 +2555,7 @@ private:
 		fallback_desc.RasterizerState.AntialiasedLineEnable = FALSE;
 		fallback_desc.RasterizerState.ForcedSampleCount = 0;
 		fallback_desc.RasterizerState.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
-		fallback_desc.DepthStencilState.DepthEnable = key.depth_enabled;
+		fallback_desc.DepthStencilState.DepthEnable = use_global_sentinel_fallback_pso ? FALSE : key.depth_enabled;
 		fallback_desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
 		fallback_desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
 		fallback_desc.DepthStencilState.StencilEnable = FALSE;
@@ -2404,12 +2563,23 @@ private:
 		fallback_desc.DepthStencilState.StencilWriteMask = D3D12_DEFAULT_STENCIL_WRITE_MASK;
 		fallback_desc.InputLayout = {};
 		fallback_desc.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
-		fallback_desc.PrimitiveTopologyType = key.primitive_topology_type != D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH ? key.primitive_topology_type : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-		fallback_desc.NumRenderTargets = key.num_render_targets;
-		std::memcpy(fallback_desc.RTVFormats, key.rtv_formats, sizeof(fallback_desc.RTVFormats));
-		fallback_desc.DSVFormat = key.dsv_format;
+		if (use_global_sentinel_fallback_pso)
+		{
+			// Canonical minimal always-valid desc; RTVFormats are zero-initialized (DXGI_FORMAT_UNKNOWN).
+			fallback_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+			fallback_desc.NumRenderTargets = 0;
+			fallback_desc.DSVFormat = DXGI_FORMAT_UNKNOWN;
+			fallback_desc.NodeMask = 0;
+		}
+		else
+		{
+			fallback_desc.PrimitiveTopologyType = key.primitive_topology_type != D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH ? key.primitive_topology_type : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+			fallback_desc.NumRenderTargets = key.num_render_targets;
+			std::memcpy(fallback_desc.RTVFormats, key.rtv_formats, sizeof(fallback_desc.RTVFormats));
+			fallback_desc.DSVFormat = key.dsv_format;
+			fallback_desc.NodeMask = source_desc.NodeMask;
+		}
 		fallback_desc.SampleDesc = { 1, 0 };
-		fallback_desc.NodeMask = source_desc.NodeMask;
 		fallback_desc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
 
 		com_ptr<ID3D12PipelineState> created;
@@ -3211,14 +3381,16 @@ private:
 			HRESULT hr = E_FAIL;
 			bool handled_by_addon_events = false;
 			bool addon_override = false;
+			D3D12PipelineCreationTiming compute_timing = {};
+			D3D12PipelineCreationTiming *const compute_timing_ptr = (async_pipeline_debug_diagnostics && job->is_compute_job) ? &compute_timing : nullptr;
 #if RESHADE_ADDON >= 2
 			ID3D12PipelineState *event_pipeline = nullptr;
 			if (job->stream_desc != nullptr)
-				handled_by_addon_events = _device_proxy->invoke_create_and_init_pipeline_event(job->stream_desc->desc, event_pipeline, hr, true, nullptr, &addon_override, _device2.get());
+				handled_by_addon_events = _device_proxy->invoke_create_and_init_pipeline_event(job->stream_desc->desc, event_pipeline, hr, true, compute_timing_ptr, &addon_override, _device2.get());
 			else if (job->graphics_desc != nullptr)
 				handled_by_addon_events = _device_proxy->invoke_create_and_init_pipeline_event(job->graphics_desc->desc, event_pipeline, hr, true, nullptr, &addon_override, _device2.get());
 			else if (job->compute_desc != nullptr)
-				handled_by_addon_events = _device_proxy->invoke_create_and_init_pipeline_event(job->compute_desc->desc, event_pipeline, hr, true, nullptr, &addon_override, _device2.get());
+				handled_by_addon_events = _device_proxy->invoke_create_and_init_pipeline_event(job->compute_desc->desc, event_pipeline, hr, true, compute_timing_ptr, &addon_override, _device2.get());
 
 			if (handled_by_addon_events && SUCCEEDED(hr))
 				real = com_ptr<ID3D12PipelineState>(event_pipeline, true);
@@ -3228,7 +3400,7 @@ private:
 				if (_device2 == nullptr)
 					hr = E_NOINTERFACE;
 				else
-					hr = invoke_timed_pipeline_creation(nullptr, D3D12PipelineCreationApi::stream, [&]() {
+					hr = invoke_timed_pipeline_creation(compute_timing_ptr, D3D12PipelineCreationApi::stream, [&]() {
 						return _device2->CreatePipelineState(&job->stream_desc->desc, IID_PPV_ARGS(&real));
 					});
 			}
@@ -3240,9 +3412,14 @@ private:
 			}
 			else if (!handled_by_addon_events && job->compute_desc != nullptr)
 			{
-				hr = invoke_timed_pipeline_creation(nullptr, D3D12PipelineCreationApi::compute, [&]() {
+				hr = invoke_timed_pipeline_creation(compute_timing_ptr, D3D12PipelineCreationApi::compute, [&]() {
 					return _device->CreateComputePipelineState(&job->compute_desc->desc, IID_PPV_ARGS(&real));
 				});
+			}
+			if (compute_timing_ptr != nullptr && compute_timing.available)
+			{
+				compute_timing.addon_override = compute_timing.addon_override || addon_override;
+				log_compute_creation_timing("async", job->compute_shader_total_bytes, job->compute_shader_info, compute_timing);
 			}
 			g_async_pipeline_callback_job_id = 0;
 			if (SUCCEEDED(hr))
@@ -3407,6 +3584,9 @@ private:
 		queued_job->compute_desc = std::move(job.compute_desc);
 		queued_job->stream_desc = std::move(job.stream_desc);
 		queued_job->shader_hashes = job.shader_hashes;
+		queued_job->compute_shader_info = job.compute_shader_info;
+		queued_job->compute_shader_total_bytes = job.compute_shader_total_bytes;
+		queued_job->is_compute_job = job.is_compute_job;
 		queued_job->id = job.id;
 		std::shared_lock<std::shared_mutex> lifecycle_lock(_compile_lifecycle_mutex);
 		if (_stop.load(std::memory_order_acquire))
@@ -3686,14 +3866,14 @@ void release_async_pipeline_state_proxy(D3D12AsyncPipelineProxy *proxy)
 		proxy->Release();
 }
 
-ID3D12PipelineState *resolve_async_pipeline_state_proxy(D3D12AsyncPipelineProxy *proxy, bool *resolved_to_fallback)
+ID3D12PipelineState *resolve_async_pipeline_state_proxy(D3D12AsyncPipelineProxy *proxy, D3D12AsyncPipelineFallbackKind *fallback_kind)
 {
-	if (resolved_to_fallback != nullptr)
-		*resolved_to_fallback = false;
+	if (fallback_kind != nullptr)
+		*fallback_kind = D3D12AsyncPipelineFallbackKind::none;
 	if constexpr (!async_pipeline_enabled)
 		return nullptr;
 
-	return proxy != nullptr ? proxy->current_native_for_bind(resolved_to_fallback) : nullptr;
+	return proxy != nullptr ? proxy->current_native_for_bind(fallback_kind) : nullptr;
 }
 
 HRESULT store_async_pipeline_state_proxy_or_defer(D3D12AsyncPipelineProxy *proxy, ID3D12PipelineLibrary *library, LPCWSTR name)
@@ -3714,10 +3894,10 @@ ID3D12PipelineState *resolve_async_pipeline_state(ID3D12PipelineState *pipeline_
 	return resolve_async_pipeline_state(pipeline_state, nullptr);
 }
 
-ID3D12PipelineState *resolve_async_pipeline_state(ID3D12PipelineState *pipeline_state, bool *resolved_to_fallback)
+ID3D12PipelineState *resolve_async_pipeline_state(ID3D12PipelineState *pipeline_state, D3D12AsyncPipelineFallbackKind *fallback_kind)
 {
-	if (resolved_to_fallback != nullptr)
-		*resolved_to_fallback = false;
+	if (fallback_kind != nullptr)
+		*fallback_kind = D3D12AsyncPipelineFallbackKind::none;
 
 	if (pipeline_state == nullptr)
 		return nullptr;
@@ -3727,7 +3907,7 @@ ID3D12PipelineState *resolve_async_pipeline_state(ID3D12PipelineState *pipeline_
 	D3D12AsyncPipelineProxy *const proxy = get_async_pipeline_state_proxy(pipeline_state);
 	if (proxy != nullptr)
 	{
-		ID3D12PipelineState *const native = proxy->current_native_for_bind(resolved_to_fallback);
+		ID3D12PipelineState *const native = proxy->current_native_for_bind(fallback_kind);
 		release_async_pipeline_state_proxy(proxy);
 		return native;
 	}

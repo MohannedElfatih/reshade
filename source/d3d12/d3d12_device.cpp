@@ -434,8 +434,8 @@ HRESULT STDMETHODCALLTYPE D3D12Device::CreateComputePipelineState(const D3D12_CO
 }
 HRESULT STDMETHODCALLTYPE D3D12Device::CreateCommandList(UINT nodeMask, D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator *pCommandAllocator, ID3D12PipelineState *pInitialState, REFIID riid, void **ppCommandList)
 {
-	bool initial_state_is_fallback = false;
-	ID3D12PipelineState *const initial_state = resolve_async_pipeline_state(pInitialState, &initial_state_is_fallback);
+	D3D12AsyncPipelineFallbackKind initial_state_fallback_kind = D3D12AsyncPipelineFallbackKind::none;
+	ID3D12PipelineState *const initial_state = resolve_async_pipeline_state(pInitialState, &initial_state_fallback_kind);
 	const HRESULT hr = _orig->CreateCommandList(nodeMask, type, pCommandAllocator, initial_state, riid, ppCommandList);
 	if (SUCCEEDED(hr))
 	{
@@ -447,11 +447,11 @@ HRESULT STDMETHODCALLTYPE D3D12Device::CreateCommandList(UINT nodeMask, D3D12_CO
 			if (const auto command_list_proxy = D3D12GraphicsCommandList::wrap(this, static_cast<IUnknown *>(*ppCommandList), riid))
 			{
 				command_list_proxy->set_async_pipeline_state_cache(pInitialState);
-				command_list_proxy->set_async_pipeline_state_is_fallback(initial_state_is_fallback);
+				command_list_proxy->set_async_pipeline_fallback_kind(initial_state_fallback_kind);
 				*ppCommandList = command_list_proxy;
 
 #if RESHADE_ADDON >= 2
-				if (initial_state != nullptr && !initial_state_is_fallback)
+				if (initial_state != nullptr && initial_state_fallback_kind == D3D12AsyncPipelineFallbackKind::none)
 					reshade::invoke_addon_event<reshade::addon_event::bind_pipeline>(command_list_proxy, reshade::api::pipeline_stage::all, to_handle(initial_state));
 #endif
 			}

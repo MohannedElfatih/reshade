@@ -6,6 +6,7 @@
 #pragma once
 
 #include "d3d12_impl_command_list.hpp"
+#include "d3d12_async_pipeline.hpp"
 
 class D3D12Device;
 class D3D12AsyncPipelineProxy;
@@ -156,7 +157,7 @@ public:
 	#pragma region ID3D12GraphicsCommandList13
 	void   STDMETHODCALLTYPE ConvertLinearAlgebraMatrix(const D3D12_LINEAR_ALGEBRA_MATRIX_CONVERSION_INFO *pDesc, UINT DescCount) override;
 	#pragma endregion
-	void set_async_pipeline_state_is_fallback(bool value) { _async_pipeline_state_is_fallback = value; }
+	void set_async_pipeline_fallback_kind(D3D12AsyncPipelineFallbackKind kind) { _async_pipeline_fallback_kind = kind; }
 	void set_async_pipeline_state_cache(ID3D12PipelineState *pipeline_state);
 	void reset_async_pipeline_state_cache();
 
@@ -168,7 +169,7 @@ private:
 #if RESHADE_ADDON >= 2
 	void invoke_barrier_event(UINT count, const D3D12_BARRIER_GROUP *barrier_groups);
 #endif
-	bool _async_pipeline_state_is_fallback = false;
+	D3D12AsyncPipelineFallbackKind _async_pipeline_fallback_kind = D3D12AsyncPipelineFallbackKind::none;
 	ID3D12PipelineState *_async_pipeline_state_cache_input = nullptr;
 	D3D12AsyncPipelineProxy *_async_pipeline_state_cache_proxy = nullptr;
 };
