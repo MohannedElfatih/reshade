@@ -37,3 +37,9 @@
 [submodule "stb_image_resize"]
 	path = deps/stb_image_resize
 	url = https://github.com/nothings/stb_image_resize
+[submodule "deps/parallel-hashmap"]
+	path = deps/parallel-hashmap
+	url = https://github.com/greg7mdp/parallel-hashmap.git
+[submodule "deps/concurrentqueue"]
+	path = deps/concurrentqueue
+	url = https://github.com/cameron314/concurrentqueue.git

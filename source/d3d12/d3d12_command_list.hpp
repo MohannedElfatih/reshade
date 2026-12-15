@@ -8,6 +8,7 @@
 #include "d3d12_impl_command_list.hpp"
 
 class D3D12Device;
+class D3D12AsyncPipelineProxy;
 
 class DECLSPEC_UUID("479B29E3-9A2C-11D0-B696-00A0C903487A") D3D12GraphicsCommandList final : public ID3D12GraphicsCommandList13, public reshade::d3d12::command_list_impl
 {
@@ -155,6 +156,9 @@ public:
 	#pragma region ID3D12GraphicsCommandList13
 	void   STDMETHODCALLTYPE ConvertLinearAlgebraMatrix(const D3D12_LINEAR_ALGEBRA_MATRIX_CONVERSION_INFO *pDesc, UINT DescCount) override;
 	#pragma endregion
+	void set_async_pipeline_state_is_fallback(bool value) { _async_pipeline_state_is_fallback = value; }
+	void set_async_pipeline_state_cache(ID3D12PipelineState *pipeline_state);
+	void reset_async_pipeline_state_cache();
 
 	using command_list_impl::_orig;
 	LONG _ref = 1;
@@ -164,4 +168,7 @@ private:
 #if RESHADE_ADDON >= 2
 	void invoke_barrier_event(UINT count, const D3D12_BARRIER_GROUP *barrier_groups);
 #endif
+	bool _async_pipeline_state_is_fallback = false;
+	ID3D12PipelineState *_async_pipeline_state_cache_input = nullptr;
+	D3D12AsyncPipelineProxy *_async_pipeline_state_cache_proxy = nullptr;
 };

@@ -10,12 +10,14 @@
 class D3D12DeviceDownlevel;
 class D3D12DeviceExt;
 class D3D12DXVKInteropDevice;
+class D3D12AsyncPipelineManager;
 
 class DECLSPEC_UUID("2523AFF4-978B-4939-BA16-8EE876A4CB2A") D3D12Device final : public ID3D12Device17, public reshade::d3d12::device_impl
 {
 	friend class D3D12DeviceDownlevel;
 	friend class D3D12DescriptorHeap;
 	friend class D3D12PipelineLibrary;
+	friend class D3D12AsyncPipelineManager;
 
 	D3D12Device(ID3D12Device *original);
 	~D3D12Device();
@@ -194,4 +196,5 @@ private:
 	D3D12DeviceExt *_vkd3d_ext = nullptr;
 	D3D12DXVKInteropDevice *_dxvk_interop = nullptr;
 #endif
+	D3D12AsyncPipelineManager *_async_pipeline_manager = nullptr;
 };
