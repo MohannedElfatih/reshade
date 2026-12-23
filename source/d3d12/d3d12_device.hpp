@@ -10,12 +10,14 @@
 class D3D12DeviceDownlevel;
 class D3D12DeviceExt;
 class D3D12DXVKInteropDevice;
+class D3D12AsyncPipelineManager;
 
 class DECLSPEC_UUID("2523AFF4-978B-4939-BA16-8EE876A4CB2A") D3D12Device final : public ID3D12Device17, public reshade::d3d12::device_impl
 {
 	friend class D3D12DeviceDownlevel;
 	friend class D3D12DescriptorHeap;
 	friend class D3D12PipelineLibrary;
+	friend class D3D12AsyncPipelineManager;
 
 	D3D12Device(ID3D12Device *original);
 	~D3D12Device();
@@ -183,9 +185,9 @@ private:
 #endif
 #if RESHADE_ADDON >= 2
 	bool invoke_create_and_init_pipeline_event(const D3D12_STATE_OBJECT_DESC &desc, ID3D12StateObject *existing_state_object, ID3D12StateObject *&state_object, HRESULT &hr);
-	bool invoke_create_and_init_pipeline_event(const D3D12_PIPELINE_STATE_STREAM_DESC &desc, ID3D12PipelineState *&pipeline, HRESULT &hr, bool with_create_pipeline);
-	bool invoke_create_and_init_pipeline_event(const D3D12_COMPUTE_PIPELINE_STATE_DESC &desc, ID3D12PipelineState *&pipeline, HRESULT &hr, bool with_create_pipeline);
-	bool invoke_create_and_init_pipeline_event(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc, ID3D12PipelineState *&pipeline, HRESULT &hr, bool with_create_pipeline);
+	bool invoke_create_and_init_pipeline_event(const D3D12_PIPELINE_STATE_STREAM_DESC &desc, ID3D12PipelineState *&pipeline, HRESULT &hr, bool with_create_pipeline, bool *addon_override = nullptr, ID3D12Device2 *device2 = nullptr);
+	bool invoke_create_and_init_pipeline_event(const D3D12_COMPUTE_PIPELINE_STATE_DESC &desc, ID3D12PipelineState *&pipeline, HRESULT &hr, bool with_create_pipeline, bool *addon_override = nullptr, ID3D12Device2 *device2 = nullptr);
+	bool invoke_create_and_init_pipeline_event(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc, ID3D12PipelineState *&pipeline, HRESULT &hr, bool with_create_pipeline, bool *addon_override = nullptr, ID3D12Device2 *device2 = nullptr);
 	bool invoke_create_and_init_pipeline_layout_event(UINT node_mask, const void *blob, size_t blob_size, ID3D12RootSignature *&root_signature, HRESULT &hr);
 #endif
 
@@ -194,4 +196,5 @@ private:
 	D3D12DeviceExt *_vkd3d_ext = nullptr;
 	D3D12DXVKInteropDevice *_dxvk_interop = nullptr;
 #endif
+	D3D12AsyncPipelineManager *_async_pipeline_manager = nullptr;
 };

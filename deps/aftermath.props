@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ImportGroup Label="PropertySheets" />
+  <!--
+    NVIDIA Nsight Aftermath SDK, which is proprietary and therefore not part of this repository.
+    The newest SDK installed with any Nsight Graphics version is used. Set the "AFTERMATH_SDK_DIR" environment variable
+    (or MSBuild property) to use another one, or set it to a directory which does not exist to build without Aftermath.
+    Without an SDK "Release Tracy" builds without Aftermath support, other configurations never use it.
+  -->
+  <!-- Newest version of the SDKs installed below "Root", their directories are named after it (an inline task, since MSBuild cannot compare across items) -->
+  <UsingTask TaskName="FindNewestAftermathSdk" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <Root ParameterType="System.String" Required="true" />
+      <SdkDir ParameterType="System.String" Output="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System.IO" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+var newest = new System.Version();
+foreach (string nsight in Directory.GetDirectories(Root, "Nsight Graphics *"))
+{
+    string sdks = Path.Combine(nsight, @"SDKs\NsightAftermathSDK");
+    if (!Directory.Exists(sdks))
+        continue;
+    foreach (string sdk in Directory.GetDirectories(sdks))
+    {
+        System.Version version;
+        if (System.Version.TryParse(Path.GetFileName(sdk), out version) && version > newest && File.Exists(Path.Combine(sdk, @"include\GFSDK_Aftermath.h")))
+        {
+            newest = version;
+            SdkDir = sdk;
+        }
+    }
+}
+]]></Code>
+    </Task>
+  </UsingTask>
+  <Target Name="AddAftermathSdk" BeforeTargets="ClCompile;GetClCommandLines" Condition="'$(Configuration)'=='Release Tracy'">
+    <PropertyGroup>
+      <AftermathSdkDir>$(AFTERMATH_SDK_DIR)</AftermathSdkDir>
+    </PropertyGroup>
+    <FindNewestAftermathSdk Root="$(ProgramW6432)\NVIDIA Corporation" Condition="'$(AFTERMATH_SDK_DIR)'=='' And '$(ProgramW6432)'!='' And Exists('$(ProgramW6432)\NVIDIA Corporation')">
+      <Output TaskParameter="SdkDir" PropertyName="AftermathSdkDir" />
+    </FindNewestAftermathSdk>
+    <PropertyGroup>
+      <_AftermathFound Condition="'$(AftermathSdkDir)'!='' And Exists('$(AftermathSdkDir)\include\GFSDK_Aftermath.h')">true</_AftermathFound>
+    </PropertyGroup>
+    <ItemGroup Condition="'$(_AftermathFound)'=='true'">
+      <ClCompile>
+        <AdditionalIncludeDirectories>$(AftermathSdkDir)\include;%(ClCompile.AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+        <PreprocessorDefinitions>RESHADE_TRACY_AFTERMATH=1;%(ClCompile.PreprocessorDefinitions)</PreprocessorDefinitions>
+      </ClCompile>
+    </ItemGroup>
+    <Message Importance="high" Text="Nsight Aftermath SDK: $(AftermathSdkDir)" Condition="'$(_AftermathFound)'=='true'" />
+  </Target>
+</Project>

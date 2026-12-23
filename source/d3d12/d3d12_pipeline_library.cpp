@@ -7,6 +7,7 @@
 
 #include "d3d12_device.hpp"
 #include "d3d12_pipeline_library.hpp"
+#include "d3d12_async_pipeline.hpp"
 #include "dll_log.hpp" // Include late to get 'hr_to_string' helper function
 #include "com_utils.hpp"
 
@@ -166,6 +167,9 @@ HRESULT STDMETHODCALLTYPE D3D12PipelineLibrary::GetDevice(REFIID riid, void **pp
 
 HRESULT STDMETHODCALLTYPE D3D12PipelineLibrary::StorePipeline(LPCWSTR pName, ID3D12PipelineState *pPipeline)
 {
+	if (HRESULT hr; store_async_pipeline_state(pPipeline, this, pName, hr))
+		return hr;
+
 	return _orig->StorePipeline(pName, pPipeline);
 }
 HRESULT STDMETHODCALLTYPE D3D12PipelineLibrary::LoadGraphicsPipeline(LPCWSTR pName, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc, REFIID riid, void **ppPipelineState)

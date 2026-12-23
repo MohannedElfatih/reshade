@@ -4,6 +4,7 @@
  */
 
 #include "d3d12_device.hpp"
+#include "d3d12_async_pipeline.hpp"
 #include "dxgi/dxgi_adapter.hpp"
 #include "dll_log.hpp" // Include late to get 'hr_to_string' helper function
 #include "hook_manager.hpp"
@@ -48,6 +49,9 @@ extern "C" HRESULT WINAPI D3D12CreateDevice(IUnknown *pAdapter, D3D_FEATURE_LEVE
 		}
 	}
 #endif
+
+	if (ppDevice != nullptr)
+		enable_async_pipeline_crash_reporting();
 
 	// NVIDIA Ansel creates a D3D11 device internally, so to avoid hooking that, set the flag that forces 'D3D11CreateDevice' to return early
 	g_in_dxgi_runtime = true;

@@ -286,6 +286,33 @@ target_compile_definitions(
     _CRT_SECURE_NO_WARNINGS
 )
 
+# parallel-hashmap
+
+add_library(parallel-hashmap INTERFACE)
+target_include_directories(
+  parallel-hashmap
+  INTERFACE
+    parallel-hashmap
+)
+
+# concurrentqueue
+
+add_library(concurrentqueue INTERFACE)
+target_include_directories(
+  concurrentqueue
+  INTERFACE
+    concurrentqueue
+)
+
+# tracy (profiling is only enabled in the MSBuild "Release Tracy" configuration, so the macros expand to nothing here)
+
+add_library(tracy INTERFACE)
+target_include_directories(
+  tracy
+  INTERFACE
+    tracy/public
+)
+
 # utfcpp
 
 add_library(utfcpp INTERFACE)

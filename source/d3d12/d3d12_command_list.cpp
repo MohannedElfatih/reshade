@@ -5,6 +5,7 @@
 
 #include "d3d12_device.hpp"
 #include "d3d12_command_list.hpp"
+#include "d3d12_async_pipeline.hpp"
 #include "d3d12_descriptor_heap.hpp"
 #include "d3d12_impl_type_convert.hpp"
 #include "dll_log.hpp"
@@ -16,7 +17,8 @@
 using reshade::d3d12::to_handle;
 
 D3D12GraphicsCommandList::D3D12GraphicsCommandList(D3D12Device *device, ID3D12GraphicsCommandList *original) :
-	command_list_impl(device, original)
+	command_list_impl(device, original),
+	_is_bundle(original->GetType() == D3D12_COMMAND_LIST_TYPE_BUNDLE)
 {
 	assert(_orig != nullptr && _device != nullptr);
 
@@ -27,9 +29,65 @@ D3D12GraphicsCommandList::D3D12GraphicsCommandList(D3D12Device *device, ID3D12Gr
 }
 D3D12GraphicsCommandList::~D3D12GraphicsCommandList()
 {
+	reset_async_pipeline_state_cache();
+
 #if RESHADE_ADDON
 	reshade::invoke_addon_event<reshade::addon_event::destroy_command_list>(this);
 #endif
+}
+
+void D3D12GraphicsCommandList::reset_async_pipeline_state_cache()
+{
+	if (_async_pipeline_state_cache_proxy != nullptr)
+	{
+		release_async_pipeline_state_proxy(_async_pipeline_state_cache_proxy);
+		_async_pipeline_state_cache_proxy = nullptr;
+	}
+	_async_pipeline_state_cache_input = nullptr;
+}
+
+void D3D12GraphicsCommandList::bind_real_compute_pipeline_state()
+{
+	// While a compute fallback is bound, the cache holds (and references) the proxy it stands in for
+	if (_async_pipeline_state_cache_proxy == nullptr)
+		return;
+
+	ID3D12PipelineState *const pipeline_state = wait_for_async_pipeline_state_proxy(_async_pipeline_state_cache_proxy);
+	if (pipeline_state == nullptr)
+	{
+		// Compilation failed, so this is handled like any other fallback from now on
+		reset_async_pipeline_state_cache();
+		return;
+	}
+
+	_orig->SetPipelineState(pipeline_state);
+	_async_pipeline_fallback_kind = D3D12AsyncPipelineFallbackKind::none;
+
+#if RESHADE_ADDON >= 2
+	// Was not invoked when the fallback was bound
+	reshade::invoke_addon_event<reshade::addon_event::bind_pipeline>(this, reshade::api::pipeline_stage::all, to_handle(pipeline_state));
+#endif
+}
+
+void D3D12GraphicsCommandList::set_async_pipeline_state_cache(ID3D12PipelineState *pipeline_state)
+{
+	reset_async_pipeline_state_cache();
+	_async_pipeline_state_cache_input = pipeline_state;
+	_async_pipeline_state_cache_proxy = get_async_pipeline_state_proxy(pipeline_state);
+}
+
+ID3D12PipelineState *D3D12GraphicsCommandList::resolve_async_pipeline_state_for_bind(ID3D12PipelineState *pipeline_state, bool wait_for_real)
+{
+	// Looking up the proxy takes a lock, so is skipped when the same pipeline state is bound again
+	if (pipeline_state != _async_pipeline_state_cache_input)
+		set_async_pipeline_state_cache(pipeline_state);
+
+	if (_async_pipeline_state_cache_proxy == nullptr)
+	{
+		_async_pipeline_fallback_kind = D3D12AsyncPipelineFallbackKind::none;
+		return pipeline_state;
+	}
+	return resolve_async_pipeline_state_proxy(_async_pipeline_state_cache_proxy, &_async_pipeline_fallback_kind, wait_for_real);
 }
 
 D3D12GraphicsCommandList *D3D12GraphicsCommandList::wrap(D3D12Device *device, IUnknown *original, REFIID riid)
@@ -220,13 +278,15 @@ HRESULT STDMETHODCALLTYPE D3D12GraphicsCommandList::Reset(ID3D12CommandAllocator
 	_previous_descriptor_heaps[1] = nullptr;
 #endif
 
-	const HRESULT hr = _orig->Reset(pAllocator, pInitialState);
+	reset_async_pipeline_state_cache();
+	ID3D12PipelineState *const initial_state = resolve_async_pipeline_state_for_bind(pInitialState, _is_bundle);
+	const HRESULT hr = _orig->Reset(pAllocator, initial_state);
 #if RESHADE_ADDON >= 2
 	if (SUCCEEDED(hr))
 	{
 		// Only invoke event if there actually is an initial state to bind, otherwise expect things were already handled by the 'reset_command_list' event above
-		if (pInitialState != nullptr)
-			reshade::invoke_addon_event<reshade::addon_event::bind_pipeline>(this, reshade::api::pipeline_stage::all, to_handle(pInitialState));
+		if (initial_state != nullptr && _async_pipeline_fallback_kind == D3D12AsyncPipelineFallbackKind::none)
+			reshade::invoke_addon_event<reshade::addon_event::bind_pipeline>(this, reshade::api::pipeline_stage::all, to_handle(initial_state));
 	}
 #endif
 
@@ -235,7 +295,9 @@ HRESULT STDMETHODCALLTYPE D3D12GraphicsCommandList::Reset(ID3D12CommandAllocator
 
 void STDMETHODCALLTYPE D3D12GraphicsCommandList::ClearState(ID3D12PipelineState *pPipelineState)
 {
-	_orig->ClearState(pPipelineState);
+	reset_async_pipeline_state_cache();
+	ID3D12PipelineState *const pipeline_state = resolve_async_pipeline_state_for_bind(pPipelineState, false);
+	_orig->ClearState(pipeline_state);
 
 	_current_root_signature[0] = nullptr;
 	_current_root_signature[1] = nullptr;
@@ -245,7 +307,8 @@ void STDMETHODCALLTYPE D3D12GraphicsCommandList::ClearState(ID3D12PipelineState 
 	_previous_descriptor_heaps[0] = nullptr;
 	_previous_descriptor_heaps[1] = nullptr;
 
-	reshade::invoke_addon_event<reshade::addon_event::bind_pipeline>(this, reshade::api::pipeline_stage::all, to_handle(pPipelineState));
+	if (pipeline_state != nullptr && _async_pipeline_fallback_kind == D3D12AsyncPipelineFallbackKind::none)
+		reshade::invoke_addon_event<reshade::addon_event::bind_pipeline>(this, reshade::api::pipeline_stage::all, to_handle(pipeline_state));
 
 	// When 'ClearState' is called, all currently bound resources are unbound.
 	// The primitive topology is set to D3D_PRIMITIVE_TOPOLOGY_UNDEFINED. Viewports, scissor rectangles, stencil reference value, and the blend factor are set to empty values (all zeros).
@@ -274,6 +337,8 @@ void STDMETHODCALLTYPE D3D12GraphicsCommandList::DrawInstanced(UINT VertexCountP
 	if (reshade::invoke_addon_event<reshade::addon_event::draw>(this, VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation))
 		return;
 #endif
+	if (skip_async_pipeline_fallback_command(false))
+		return;
 	_orig->DrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
 }
 void STDMETHODCALLTYPE D3D12GraphicsCommandList::DrawIndexedInstanced(UINT IndexCountPerInstance, UINT InstanceCount, UINT StartIndexLocation, INT BaseVertexLocation, UINT StartInstanceLocation)
@@ -282,14 +347,21 @@ void STDMETHODCALLTYPE D3D12GraphicsCommandList::DrawIndexedInstanced(UINT Index
 	if (reshade::invoke_addon_event<reshade::addon_event::draw_indexed>(this, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation))
 		return;
 #endif
+	if (skip_async_pipeline_fallback_command(false))
+		return;
 	_orig->DrawIndexedInstanced(IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
 }
 void STDMETHODCALLTYPE D3D12GraphicsCommandList::Dispatch(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ)
 {
+	if (_async_pipeline_fallback_kind == D3D12AsyncPipelineFallbackKind::compute)
+		bind_real_compute_pipeline_state();
+
 #if RESHADE_ADDON
 	if (reshade::invoke_addon_event<reshade::addon_event::dispatch>(this, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ))
 		return;
 #endif
+	if (skip_async_pipeline_fallback_command(true))
+		return;
 	_orig->Dispatch(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 }
 void STDMETHODCALLTYPE D3D12GraphicsCommandList::CopyBufferRegion(ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT64 NumBytes)
@@ -492,10 +564,12 @@ void STDMETHODCALLTYPE D3D12GraphicsCommandList::OMSetStencilRef(UINT StencilRef
 }
 void STDMETHODCALLTYPE D3D12GraphicsCommandList::SetPipelineState(ID3D12PipelineState *pPipelineState)
 {
-	_orig->SetPipelineState(pPipelineState);
+	ID3D12PipelineState *const pipeline_state = resolve_async_pipeline_state_for_bind(pPipelineState, _is_bundle);
+	_orig->SetPipelineState(pipeline_state);
 
 #if RESHADE_ADDON >= 2
-	reshade::invoke_addon_event<reshade::addon_event::bind_pipeline>(this, reshade::api::pipeline_stage::all, to_handle(pPipelineState));
+	if (pipeline_state != nullptr && _async_pipeline_fallback_kind == D3D12AsyncPipelineFallbackKind::none)
+		reshade::invoke_addon_event<reshade::addon_event::bind_pipeline>(this, reshade::api::pipeline_stage::all, to_handle(pipeline_state));
 #endif
 }
 void STDMETHODCALLTYPE D3D12GraphicsCommandList::ResourceBarrier(UINT NumBarriers, const D3D12_RESOURCE_BARRIER *pBarriers)
@@ -550,6 +624,12 @@ void STDMETHODCALLTYPE D3D12GraphicsCommandList::ExecuteBundle(ID3D12GraphicsCom
 #endif
 
 	_orig->ExecuteBundle(command_list_proxy->_orig);
+
+	// The pipeline state a bundle leaves bound carries over to this command list
+	// That also is the case for a bundle which never bound one, it then leaves the default (null) pipeline state behind
+	_async_pipeline_fallback_kind = command_list_proxy->_async_pipeline_fallback_kind;
+	// Whatever was cached no longer is what is bound
+	reset_async_pipeline_state_cache();
 }
 void STDMETHODCALLTYPE D3D12GraphicsCommandList::SetDescriptorHeaps(UINT NumDescriptorHeaps, ID3D12DescriptorHeap *const *ppDescriptorHeaps)
 {
@@ -997,10 +1077,15 @@ void STDMETHODCALLTYPE D3D12GraphicsCommandList::EndEvent()
 }
 void STDMETHODCALLTYPE D3D12GraphicsCommandList::ExecuteIndirect(ID3D12CommandSignature *pCommandSignature, UINT MaxCommandCount, ID3D12Resource *pArgumentBuffer, UINT64 ArgumentBufferOffset, ID3D12Resource *pCountBuffer, UINT64 CountBufferOffset)
 {
+	if (_async_pipeline_fallback_kind == D3D12AsyncPipelineFallbackKind::compute)
+		bind_real_compute_pipeline_state();
+
 #if RESHADE_ADDON
 	if (reshade::invoke_addon_event<reshade::addon_event::draw_or_dispatch_indirect>(this, reshade::api::indirect_command::unknown, to_handle(pArgumentBuffer), ArgumentBufferOffset, MaxCommandCount, 0))
 		return;
 #endif
+	if (skip_async_pipeline_fallback_command(_async_pipeline_fallback_kind == D3D12AsyncPipelineFallbackKind::compute))
+		return;
 	_orig->ExecuteIndirect(pCommandSignature, MaxCommandCount, pArgumentBuffer, ArgumentBufferOffset, pCountBuffer, CountBufferOffset);
 }
 
@@ -1203,6 +1288,8 @@ void STDMETHODCALLTYPE D3D12GraphicsCommandList::SetPipelineState1(ID3D12StateOb
 	assert(_interface_version >= 4);
 
 	static_cast<ID3D12GraphicsCommandList4 *>(_orig)->SetPipelineState1(pStateObject);
+	// The state object replaces the bound pipeline state, so a pending fallback no longer is bound
+	_async_pipeline_fallback_kind = D3D12AsyncPipelineFallbackKind::none;
 
 #if RESHADE_ADDON >= 2
 	// Currently 'SetPipelineState1' is only used for setting ray tracing pipeline state
@@ -1257,6 +1344,8 @@ void STDMETHODCALLTYPE D3D12GraphicsCommandList::DispatchMesh(UINT ThreadGroupCo
 	if (reshade::invoke_addon_event<reshade::addon_event::dispatch_mesh>(this, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ))
 		return;
 #endif
+	if (skip_async_pipeline_fallback_command(true))
+		return;
 
 	static_cast<ID3D12GraphicsCommandList6 *>(_orig)->DispatchMesh(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 }
@@ -1311,6 +1400,8 @@ void   STDMETHODCALLTYPE D3D12GraphicsCommandList::SetProgram(const D3D12_SET_PR
 	assert(_interface_version >= 10);
 
 	static_cast<ID3D12GraphicsCommandList10 *>(_orig)->SetProgram(pDesc);
+	// The program replaces the bound pipeline state, so a pending fallback no longer is bound
+	_async_pipeline_fallback_kind = D3D12AsyncPipelineFallbackKind::none;
 }
 void   STDMETHODCALLTYPE D3D12GraphicsCommandList::DispatchGraph(const D3D12_DISPATCH_GRAPH_DESC *pDesc)
 {

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ImportGroup Label="PropertySheets" />
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(SolutionDir)deps\tracy\public;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <!-- Profiling is only compiled into the "Release Tracy" configuration, all Tracy macros expand to nothing elsewhere -->
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Release Tracy'">
+    <ClCompile>
+      <PreprocessorDefinitions>TRACY_ENABLE;TRACY_ONLY_LOCALHOST;TRACY_NO_BROADCAST;TRACY_DELAYED_INIT;TRACY_MANUAL_LIFETIME;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <!-- Do not make loading ReShade depend on these, games may ship their own (outdated) copy of "dbghelp.dll" -->
+      <DelayLoadDLLs>dbghelp.dll;secur32.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
+    </Link>
+  </ItemDefinitionGroup>
+</Project>

@@ -6,8 +6,10 @@
 #pragma once
 
 #include "d3d12_impl_command_list.hpp"
+#include "d3d12_async_pipeline.hpp"
 
 class D3D12Device;
+class D3D12AsyncPipelineProxy;
 
 class DECLSPEC_UUID("479B29E3-9A2C-11D0-B696-00A0C903487A") D3D12GraphicsCommandList final : public ID3D12GraphicsCommandList13, public reshade::d3d12::command_list_impl
 {
@@ -155,6 +157,9 @@ public:
 	#pragma region ID3D12GraphicsCommandList13
 	void   STDMETHODCALLTYPE ConvertLinearAlgebraMatrix(const D3D12_LINEAR_ALGEBRA_MATRIX_CONVERSION_INFO *pDesc, UINT DescCount) override;
 	#pragma endregion
+	void set_async_pipeline_fallback_kind(D3D12AsyncPipelineFallbackKind kind) { _async_pipeline_fallback_kind = kind; }
+	void set_async_pipeline_state_cache(ID3D12PipelineState *pipeline_state);
+	void reset_async_pipeline_state_cache();
 
 	using command_list_impl::_orig;
 	LONG _ref = 1;
@@ -164,4 +169,14 @@ private:
 #if RESHADE_ADDON >= 2
 	void invoke_barrier_event(UINT count, const D3D12_BARRIER_GROUP *barrier_groups);
 #endif
+	// Replaces a bound compute fallback with the real pipeline state before a dispatch
+	void bind_real_compute_pipeline_state();
+	// Returns the native pipeline state to bind for 'pipeline_state' and tracks whether that is a fallback
+	ID3D12PipelineState *resolve_async_pipeline_state_for_bind(ID3D12PipelineState *pipeline_state, bool wait_for_real);
+	// Whether a draw or dispatch has to be dropped because a fallback is bound ("FallbackMode")
+	bool skip_async_pipeline_fallback_command(bool dispatch) const { return _async_pipeline_fallback_kind != D3D12AsyncPipelineFallbackKind::none && should_skip_async_pipeline_fallback_command(dispatch); }
+	D3D12AsyncPipelineFallbackKind _async_pipeline_fallback_kind = D3D12AsyncPipelineFallbackKind::none;
+	const bool _is_bundle;
+	ID3D12PipelineState *_async_pipeline_state_cache_input = nullptr;
+	D3D12AsyncPipelineProxy *_async_pipeline_state_cache_proxy = nullptr;
 };

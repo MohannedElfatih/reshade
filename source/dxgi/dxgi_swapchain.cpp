@@ -18,6 +18,7 @@
 #include "addon_manager.hpp"
 #endif
 #include "runtime_manager.hpp"
+#include <tracy/Tracy.hpp>
 
 #if RESHADE_ADDON
 extern bool modify_swapchain_desc(reshade::api::device_api api, DXGI_SWAP_CHAIN_DESC &desc, UINT &sync_interval);
@@ -973,6 +974,13 @@ void DXGISwapChain::on_present(UINT flags, [[maybe_unused]] const DXGI_PRESENT_P
 	// Also skip when the same frame is presented multiple times
 	if (_was_still_drawing_last_frame)
 		return;
+
+	// Both 'Present' and 'Present1' end up here, so this marks each frame exactly once
+	// The profiler is only running after a D3D12 device was created
+	if (TracyIsStarted)
+	{
+		FrameMark;
+	}
 
 	assert(_is_initialized);
 

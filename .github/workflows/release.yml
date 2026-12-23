@@ -1,0 +1,131 @@
+name: release
+run-name: Release ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v6.9.1-async.1)'
+        required: true
+        type: string
+      prerelease:
+        description: 'Mark as pre-release'
+        required: false
+        type: boolean
+        default: false
+      include_tracy:
+        description: 'Also attach the Tracy profiling build (64-bit)'
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  release:
+    runs-on: windows-latest
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          submodules: true
+
+      - name: Validate tag
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ($env:TAG -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\z') {
+            throw "Invalid tag '$env:TAG', expected 'vX.Y.Z' or 'vX.Y.Z-suffix'."
+          }
+
+          git rev-parse --quiet --verify "refs/tags/$env:TAG" | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            throw "Tag '$env:TAG' already exists."
+          }
+
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            throw "Release '$env:TAG' already exists."
+          }
+
+          # Both lookups above are expected to fail, do not let their exit code fail the step
+          exit 0
+
+      # 'tools/update_version.ps1' generates 'res/version.h' from 'git describe' and falls back to version 0.0.0 without tags.
+      # Tag the commit locally (not pushed), so that the version of the binaries matches the release tag.
+      - name: Tag commit for versioning
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          git -c user.name=ci -c user.email=ci@localhost tag --annotate $env:TAG --message $env:TAG
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.x'
+
+      - name: Set up MSBuild
+        uses: microsoft/setup-msbuild@v3
+
+      - name: Build ReShade (32-bit)
+        run: |
+          msbuild ReShade.sln /p:Configuration=Release /p:Platform=32-bit
+
+      - name: Build ReShade (64-bit)
+        run: |
+          msbuild ReShade.sln /p:Configuration=Release /p:Platform=64-bit
+
+      - name: Build ReShade Setup
+        run: |
+          msbuild ReShade.sln /p:Configuration="Release Setup"
+
+      # The Tracy build produces the same file names as the normal one, so stage it under different names
+      - name: Build ReShade Tracy (64-bit)
+        if: ${{ inputs.include_tracy }}
+        shell: pwsh
+        run: |
+          msbuild ReShade.sln -t:ReShade "-p:Configuration=Release Tracy" -p:Platform=64-bit
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+          New-Item -ItemType Directory -Path staging -Force | Out-Null
+          Copy-Item -LiteralPath 'bin/x64/Release Tracy/ReShade64.dll' -Destination staging/ReShade64-Tracy.dll -ErrorAction Stop
+          Copy-Item -LiteralPath 'bin/x64/Release Tracy/ReShade64.pdb' -Destination staging/ReShade64-Tracy.pdb -ErrorAction Stop
+
+      - name: Create GitHub release
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          INCLUDE_TRACY: ${{ inputs.include_tracy }}
+          TARGET_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $assets = @(
+            'bin/Win32/Release/ReShade32.dll'
+            'bin/x64/Release/ReShade64.dll'
+            'bin/AnyCPU/Release/ReShade Setup.exe'
+          )
+          if ($env:INCLUDE_TRACY -eq 'true') {
+            $assets += 'staging/ReShade64-Tracy.dll'
+            $assets += 'staging/ReShade64-Tracy.pdb'
+          }
+
+          $options = @('--target', $env:TARGET_SHA, '--title', $env:TAG, '--generate-notes')
+          if ($env:PRERELEASE -eq 'true') {
+            $options += '--prerelease'
+          }
+
+          gh release create $env:TAG @assets @options

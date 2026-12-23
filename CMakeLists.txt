@@ -171,8 +171,16 @@ set(RESHADE_SOURCE_DIRECTX
   source/d3d12/d3d12_command_queue.hpp
   source/d3d12/d3d12_command_queue_downlevel.cpp
   source/d3d12/d3d12_command_queue_downlevel.hpp
+  source/d3d12/d3d12_async_pipeline.cpp
+  source/d3d12/d3d12_async_pipeline.hpp
+  source/d3d12/d3d12_async_pipeline_shaders.hpp
   source/d3d12/d3d12_descriptor_heap.cpp
   source/d3d12/d3d12_device.cpp
+  source/d3d12/d3d12_aftermath.cpp
+  source/d3d12/d3d12_aftermath.hpp
+  source/d3d12/d3d12_crash_report.hpp
+  source/d3d12/d3d12_dred.cpp
+  source/d3d12/d3d12_dred.hpp
   source/d3d12/d3d12_device_downlevel.cpp
   source/d3d12/d3d12_extensions.cpp
   source/d3d12/d3d12_extensions.hpp
@@ -390,9 +398,9 @@ endif()
 target_link_libraries(
   ReShade
   PRIVATE
-    ReShadeFX fpng glad jxl stb utfcpp VMA
+    ReShadeFX concurrentqueue fpng glad jxl parallel-hashmap stb tracy utfcpp VMA
     $<$<BOOL:${RESHADE_GUI}>:ImGui>
-    $<$<PLATFORM_ID:Windows>:D3D12On7 MinHook OpenVR OpenXR Windows>
+    $<$<PLATFORM_ID:Windows>:D3D12On7 MinHook OpenVR OpenXR Windows d3dcompiler.lib>
 )
 
 

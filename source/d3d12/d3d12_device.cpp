@@ -8,6 +8,7 @@
 #include "d3d12_device_extensions.hpp"
 #include "d3d12_command_list.hpp"
 #include "d3d12_command_queue.hpp"
+#include "d3d12_async_pipeline.hpp"
 #include "d3d12_descriptor_heap.hpp"
 #include "d3d12_pipeline_library.hpp"
 #include "d3d12_resource.hpp"
@@ -36,6 +37,10 @@ D3D12Device::D3D12Device(ID3D12Device *original) :
 	D3D12Device *const device_proxy = this;
 	_orig->SetPrivateData(__uuidof(D3D12Device), sizeof(device_proxy), &device_proxy);
 
+#if RESHADE_ADDON >= 2
+	_async_pipeline_manager = create_d3d12_async_pipeline_manager(this, _orig);
+#endif
+
 #if RESHADE_ADDON
 	reshade::load_addons();
 
@@ -44,6 +49,9 @@ D3D12Device::D3D12Device(ID3D12Device *original) :
 }
 D3D12Device::~D3D12Device()
 {
+	destroy_d3d12_async_pipeline_manager(_async_pipeline_manager);
+	_async_pipeline_manager = nullptr;
+
 #if RESHADE_ADDON
 	reshade::invoke_addon_event<reshade::addon_event::destroy_device>(this);
 
@@ -363,6 +371,9 @@ HRESULT STDMETHODCALLTYPE D3D12Device::CreateGraphicsPipelineState(const D3D12_G
 		return E_INVALIDARG;
 
 	HRESULT hr = S_OK;
+	if (_async_pipeline_manager != nullptr && ppPipelineState != nullptr)
+		hr = create_async_graphics_pipeline_state(_async_pipeline_manager, pDesc, riid, ppPipelineState);
+	else
 #if RESHADE_ADDON >= 2
 	if (ppPipelineState == nullptr || ( // This can happen when application only wants to validate input parameters
 		riid != __uuidof(ID3D12PipelineState) &&
@@ -386,6 +397,9 @@ HRESULT STDMETHODCALLTYPE D3D12Device::CreateComputePipelineState(const D3D12_CO
 		return E_INVALIDARG;
 
 	HRESULT hr = S_OK;
+	if (_async_pipeline_manager != nullptr && ppPipelineState != nullptr)
+		hr = create_async_compute_pipeline_state(_async_pipeline_manager, pDesc, riid, ppPipelineState);
+	else
 #if RESHADE_ADDON >= 2
 	if (ppPipelineState == nullptr || ( // This can happen when application only wants to validate input parameters
 		riid != __uuidof(ID3D12PipelineState) &&
@@ -405,7 +419,9 @@ HRESULT STDMETHODCALLTYPE D3D12Device::CreateComputePipelineState(const D3D12_CO
 }
 HRESULT STDMETHODCALLTYPE D3D12Device::CreateCommandList(UINT nodeMask, D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator *pCommandAllocator, ID3D12PipelineState *pInitialState, REFIID riid, void **ppCommandList)
 {
-	const HRESULT hr = _orig->CreateCommandList(nodeMask, type, pCommandAllocator, pInitialState, riid, ppCommandList);
+	D3D12AsyncPipelineFallbackKind initial_state_fallback_kind = D3D12AsyncPipelineFallbackKind::none;
+	ID3D12PipelineState *const initial_state = resolve_async_pipeline_state(pInitialState, &initial_state_fallback_kind, type == D3D12_COMMAND_LIST_TYPE_BUNDLE);
+	const HRESULT hr = _orig->CreateCommandList(nodeMask, type, pCommandAllocator, initial_state, riid, ppCommandList);
 	if (SUCCEEDED(hr))
 	{
 		assert(ppCommandList != nullptr);
@@ -415,11 +431,13 @@ HRESULT STDMETHODCALLTYPE D3D12Device::CreateCommandList(UINT nodeMask, D3D12_CO
 		{
 			if (const auto command_list_proxy = D3D12GraphicsCommandList::wrap(this, static_cast<IUnknown *>(*ppCommandList), riid))
 			{
+				command_list_proxy->set_async_pipeline_state_cache(pInitialState);
+				command_list_proxy->set_async_pipeline_fallback_kind(initial_state_fallback_kind);
 				*ppCommandList = command_list_proxy;
 
 #if RESHADE_ADDON >= 2
-				if (pInitialState != nullptr)
-					reshade::invoke_addon_event<reshade::addon_event::bind_pipeline>(command_list_proxy, reshade::api::pipeline_stage::all, to_handle(pInitialState));
+				if (initial_state != nullptr && initial_state_fallback_kind == D3D12AsyncPipelineFallbackKind::none)
+					reshade::invoke_addon_event<reshade::addon_event::bind_pipeline>(command_list_proxy, reshade::api::pipeline_stage::all, to_handle(initial_state));
 #endif
 			}
 		}
@@ -1081,7 +1099,7 @@ HRESULT STDMETHODCALLTYPE D3D12Device::MakeResident(UINT NumObjects, ID3D12Pagea
 			SUCCEEDED(ppObjects[i]->QueryInterface(&descriptor_heap_proxy)))
 			objects[i] = descriptor_heap_proxy->_orig;
 		else
-			objects[i] = ppObjects[i];
+			objects[i] = resolve_async_pageable_for_make_resident(ppObjects[i]);
 	}
 	ppObjects = objects.p;
 #endif
@@ -1100,7 +1118,7 @@ HRESULT STDMETHODCALLTYPE D3D12Device::Evict(UINT NumObjects, ID3D12Pageable *co
 			SUCCEEDED(ppObjects[i]->QueryInterface(&descriptor_heap_proxy)))
 			objects[i] = descriptor_heap_proxy->_orig;
 		else
-			objects[i] = ppObjects[i];
+			objects[i] = resolve_async_pageable_for_evict(ppObjects[i]);
 	}
 	ppObjects = objects.p;
 #endif
@@ -1194,7 +1212,7 @@ HRESULT STDMETHODCALLTYPE D3D12Device::CreatePipelineLibrary(const void *pLibrar
 	if (SUCCEEDED(hr))
 	{
 #if RESHADE_ADDON >= 2
-		if (ppPipelineLibrary != nullptr && (
+		if (ppPipelineLibrary != nullptr && (_async_pipeline_manager != nullptr ||
 			reshade::has_addon_event<reshade::addon_event::init_pipeline>() ||
 			reshade::has_addon_event<reshade::addon_event::destroy_pipeline>()))
 		{
@@ -1228,7 +1246,7 @@ HRESULT STDMETHODCALLTYPE D3D12Device::SetResidencyPriority(UINT NumObjects, ID3
 			SUCCEEDED(ppObjects[i]->QueryInterface(&descriptor_heap_proxy)))
 			objects[i] = descriptor_heap_proxy->_orig;
 		else
-			objects[i] = ppObjects[i];
+			objects[i] = resolve_async_pageable_for_residency_priority(ppObjects[i], pPriorities[i]);
 	}
 	ppObjects = objects.p;
 #endif
@@ -1244,6 +1262,9 @@ HRESULT STDMETHODCALLTYPE D3D12Device::CreatePipelineState(const D3D12_PIPELINE_
 		return E_INVALIDARG;
 
 	HRESULT hr = S_OK;
+	if (_async_pipeline_manager != nullptr && ppPipelineState != nullptr)
+		hr = create_async_pipeline_state_stream(_async_pipeline_manager, pDesc, riid, ppPipelineState);
+	else
 #if RESHADE_ADDON >= 2
 	if (ppPipelineState == nullptr || ( // This can happen when application only wants to validate input parameters
 		riid != __uuidof(ID3D12PipelineState) &&
@@ -1288,7 +1309,7 @@ HRESULT STDMETHODCALLTYPE D3D12Device::EnqueueMakeResident(D3D12_RESIDENCY_FLAGS
 			SUCCEEDED(ppObjects[i]->QueryInterface(&descriptor_heap_proxy)))
 			objects[i] = descriptor_heap_proxy->_orig;
 		else
-			objects[i] = ppObjects[i];
+			objects[i] = resolve_async_pageable_for_make_resident(ppObjects[i]);
 	}
 	ppObjects = objects.p;
 #endif
@@ -3051,8 +3072,11 @@ bool D3D12Device::invoke_create_and_init_pipeline_event(const D3D12_STATE_OBJECT
 
 	return true;
 }
-bool D3D12Device::invoke_create_and_init_pipeline_event(const D3D12_PIPELINE_STATE_STREAM_DESC &internal_desc, ID3D12PipelineState *&d3d_pipeline, HRESULT &hr, bool with_create_pipeline)
+bool D3D12Device::invoke_create_and_init_pipeline_event(const D3D12_PIPELINE_STATE_STREAM_DESC &internal_desc, ID3D12PipelineState *&d3d_pipeline, HRESULT &hr, bool with_create_pipeline, bool *addon_override, ID3D12Device2 *device2)
 {
+	if (addon_override != nullptr)
+		*addon_override = false;
+
 	if (!reshade::has_addon_event<reshade::addon_event::init_pipeline>() &&
 		!reshade::has_addon_event<reshade::addon_event::destroy_pipeline>() &&
 		(!with_create_pipeline || !reshade::has_addon_event<reshade::addon_event::create_pipeline>()))
@@ -3254,16 +3278,23 @@ bool D3D12Device::invoke_create_and_init_pipeline_event(const D3D12_PIPELINE_STA
 	{
 		if (reshade::invoke_addon_event<reshade::addon_event::create_pipeline>(this, layout, static_cast<uint32_t>(subobjects.size()), subobjects.data()))
 		{
+			if (addon_override != nullptr)
+				*addon_override = true;
 			reshade::api::pipeline pipeline;
 			hr = device_impl::create_pipeline(layout, static_cast<uint32_t>(subobjects.size()), subobjects.data(), &pipeline) ? S_OK : E_FAIL;
 			d3d_pipeline = reinterpret_cast<ID3D12PipelineState *>(pipeline.handle);
 		}
 		else
 		{
-			if (!check_and_upgrade_interface(__uuidof(ID3D12Device2)))
-				return false;
+			ID3D12Device2 *target_device2 = device2;
+			if (target_device2 == nullptr)
+			{
+				if (!check_and_upgrade_interface(__uuidof(ID3D12Device2)))
+					return false;
+				target_device2 = static_cast<ID3D12Device2 *>(_orig);
+			}
 
-			hr = static_cast<ID3D12Device2 *>(_orig)->CreatePipelineState(&internal_desc, IID_PPV_ARGS(&d3d_pipeline));
+			hr = target_device2->CreatePipelineState(&internal_desc, IID_PPV_ARGS(&d3d_pipeline));
 		}
 	}
 	else
@@ -3286,7 +3317,7 @@ bool D3D12Device::invoke_create_and_init_pipeline_event(const D3D12_PIPELINE_STA
 
 	return true;
 }
-bool D3D12Device::invoke_create_and_init_pipeline_event(const D3D12_COMPUTE_PIPELINE_STATE_DESC &internal_desc, ID3D12PipelineState *&d3d_pipeline, HRESULT &hr, bool with_create_pipeline)
+bool D3D12Device::invoke_create_and_init_pipeline_event(const D3D12_COMPUTE_PIPELINE_STATE_DESC &internal_desc, ID3D12PipelineState *&d3d_pipeline, HRESULT &hr, bool with_create_pipeline, bool *addon_override, ID3D12Device2 *device2)
 {
 	struct
 	{
@@ -3305,9 +3336,9 @@ bool D3D12Device::invoke_create_and_init_pipeline_event(const D3D12_COMPUTE_PIPE
 		{ internal_desc.Flags }
 	};
 
-	return invoke_create_and_init_pipeline_event(D3D12_PIPELINE_STATE_STREAM_DESC { sizeof(stream_data), &stream_data }, d3d_pipeline, hr, with_create_pipeline);
+	return invoke_create_and_init_pipeline_event(D3D12_PIPELINE_STATE_STREAM_DESC { sizeof(stream_data), &stream_data }, d3d_pipeline, hr, with_create_pipeline, addon_override, device2);
 }
-bool D3D12Device::invoke_create_and_init_pipeline_event(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &internal_desc, ID3D12PipelineState *&d3d_pipeline, HRESULT &hr, bool with_create_pipeline)
+bool D3D12Device::invoke_create_and_init_pipeline_event(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &internal_desc, ID3D12PipelineState *&d3d_pipeline, HRESULT &hr, bool with_create_pipeline, bool *addon_override, ID3D12Device2 *device2)
 {
 	struct
 	{
@@ -3356,7 +3387,7 @@ bool D3D12Device::invoke_create_and_init_pipeline_event(const D3D12_GRAPHICS_PIP
 		{ internal_desc.Flags }
 	};
 
-	return invoke_create_and_init_pipeline_event(D3D12_PIPELINE_STATE_STREAM_DESC { sizeof(stream_data), &stream_data }, d3d_pipeline, hr, with_create_pipeline);
+	return invoke_create_and_init_pipeline_event(D3D12_PIPELINE_STATE_STREAM_DESC { sizeof(stream_data), &stream_data }, d3d_pipeline, hr, with_create_pipeline, addon_override, device2);
 }
 
 bool D3D12Device::invoke_create_and_init_pipeline_layout_event(UINT node_mask, const void *blob, size_t blob_size, ID3D12RootSignature *&root_signature, HRESULT &hr)

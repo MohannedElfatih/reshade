@@ -25,6 +25,14 @@
       <Configuration>Release</Configuration>
       <Platform>x64</Platform>
     </ProjectConfiguration>
+    <ProjectConfiguration Include="Release Tracy|Win32">
+      <Configuration>Release Tracy</Configuration>
+      <Platform>Win32</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release Tracy|x64">
+      <Configuration>Release Tracy</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
     <ProjectConfiguration Include="Release App|Win32">
       <Configuration>Release App</Configuration>
       <Platform>Win32</Platform>
@@ -73,7 +81,7 @@
     <UseDebugLibraries>true</UseDebugLibraries>
     <LinkIncremental>true</LinkIncremental>
   </PropertyGroup>
-  <PropertyGroup Label="Configuration" Condition="'$(Configuration)'=='Release' Or '$(Configuration)'=='Release Signed'">
+  <PropertyGroup Label="Configuration" Condition="'$(Configuration)'=='Release' Or '$(Configuration)'=='Release Signed' Or '$(Configuration)'=='Release Tracy'">
     <ConfigurationType>DynamicLibrary</ConfigurationType>
     <UseDebugLibraries>false</UseDebugLibraries>
     <LinkIncremental>false</LinkIncremental>
@@ -97,6 +105,10 @@
     <Import Project="deps\MinHook.props" />
     <Import Project="deps\OpenVR.props" />
     <Import Project="deps\OpenXR.props" />
+    <Import Project="deps\parallel-hashmap.props" />
+    <Import Project="deps\concurrentqueue.props" />
+    <Import Project="deps\tracy.props" />
+    <Import Project="deps\aftermath.props" />
     <Import Project="deps\stb.props" />
     <Import Project="deps\utfcpp.props" />
     <Import Project="deps\VMA.props" />
@@ -105,7 +117,7 @@
   <PropertyGroup>
     <ExecutablePath>tools;$(ExecutablePath)</ExecutablePath>
   </PropertyGroup>
-  <PropertyGroup Condition="'$(Configuration)'=='Release' Or '$(Configuration)'=='Release Signed'">
+  <PropertyGroup Condition="'$(Configuration)'=='Release' Or '$(Configuration)'=='Release Signed' Or '$(Configuration)'=='Release Tracy'">
     <GenerateManifest>false</GenerateManifest>
   </PropertyGroup>
   <ItemDefinitionGroup>
@@ -248,7 +260,7 @@
       <Command>powershell -ExecutionPolicy Bypass -File tools\update_version.ps1 res\version.h -config "$(Configuration)" -platform "$(Platform)"</Command>
     </PreBuildEvent>
   </ItemDefinitionGroup>
-  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32' Or '$(Configuration)|$(Platform)'=='Release Tracy|Win32'">
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
       <Optimization>MaxSpeed</Optimization>
@@ -290,7 +302,7 @@
       <Command>powershell -ExecutionPolicy Bypass -File tools\update_version.ps1 res\version.h -config "$(Configuration)" -platform "$(Platform)"</Command>
     </PreBuildEvent>
   </ItemDefinitionGroup>
-  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64' Or '$(Configuration)|$(Platform)'=='Release Tracy|x64'">
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
       <Optimization>MaxSpeed</Optimization>
@@ -502,6 +514,15 @@
       <Command>signtool sign /f "$(SolutionDir)\res\sign.pfx" /fd sha1 /t http://timestamp.digicert.com "$(TargetPath)"</Command>
     </PostBuildEvent>
   </ItemDefinitionGroup>
+  <!-- Keep full debug information for profiling, unlike "Release" whose settings this configuration otherwise shares -->
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Release Tracy'">
+    <ClCompile>
+      <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
+    </ClCompile>
+    <Link>
+      <GenerateDebugInformation>DebugFull</GenerateDebugInformation>
+    </Link>
+  </ItemDefinitionGroup>
   <ItemGroup>
     <ProjectReference Include="deps\fpng.vcxproj">
       <Project>{79f676af-1a25-49bb-9549-e533d162fb0a}</Project>
@@ -535,6 +556,9 @@
       <ForcedIncludeFiles>reshade.hpp;%(ForcedIncludeFiles)</ForcedIncludeFiles>
       <PreprocessorDefinitions>BUILTIN_ADDON;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
+    <ClCompile Include="deps\tracy\public\TracyClient.cpp">
+      <ExcludedFromBuild Condition="'$(Configuration)'!='Release Tracy'">true</ExcludedFromBuild>
+    </ClCompile>
     <ClCompile Include="source\addon.cpp" />
     <ClCompile Include="source\addon_manager.cpp" />
     <ClCompile Include="source\d2d1\d2d1.cpp" />
@@ -566,11 +590,14 @@
     <ClCompile Include="source\d3d11\d3d11_impl_type_convert.cpp" />
     <ClCompile Include="source\d3d11\d3d11_resource.cpp" />
     <ClCompile Include="source\d3d12\d3d12.cpp" />
+    <ClCompile Include="source\d3d12\d3d12_async_pipeline.cpp" />
     <ClCompile Include="source\d3d12\d3d12_command_list.cpp" />
     <ClCompile Include="source\d3d12\d3d12_command_queue.cpp" />
     <ClCompile Include="source\d3d12\d3d12_command_queue_downlevel.cpp" />
     <ClCompile Include="source\d3d12\d3d12_descriptor_heap.cpp" />
     <ClCompile Include="source\d3d12\d3d12_device.cpp" />
+    <ClCompile Include="source\d3d12\d3d12_aftermath.cpp" />
+    <ClCompile Include="source\d3d12\d3d12_dred.cpp" />
     <ClCompile Include="source\d3d12\d3d12_device_downlevel.cpp" />
     <ClCompile Include="source\d3d12\d3d12_device_extensions.cpp" />
     <ClCompile Include="source\d3d12\d3d12_impl_command_list.cpp" />
@@ -629,10 +656,10 @@
     <ClCompile Include="source\imgui_widgets.cpp" />
     <ClCompile Include="source\ini_file.cpp" />
     <ClCompile Include="source\opengl\opengl.cpp">
-      <AdditionalOptions Condition="'$(Configuration)'=='Release' Or '$(Configuration)'=='Release Signed' Or '$(Configuration)'=='Release App'">/Zc:threadSafeInit- %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions Condition="'$(Configuration)'=='Release' Or '$(Configuration)'=='Release Signed' Or '$(Configuration)'=='Release App' Or '$(Configuration)'=='Release Tracy'">/Zc:threadSafeInit- %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <ClCompile Include="source\opengl\opengl_hooks_ffp.cpp">
-      <AdditionalOptions Condition="'$(Configuration)'=='Release' Or '$(Configuration)'=='Release Signed' Or '$(Configuration)'=='Release App'">/Zc:threadSafeInit- %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions Condition="'$(Configuration)'=='Release' Or '$(Configuration)'=='Release Signed' Or '$(Configuration)'=='Release App' Or '$(Configuration)'=='Release Tracy'">/Zc:threadSafeInit- %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <ClCompile Include="source\opengl\opengl_hooks_wgl.cpp" />
     <ClCompile Include="source\opengl\opengl_impl_command_list.cpp" />
@@ -713,11 +740,16 @@
     <ClInclude Include="source\d3d11\d3d11_impl_type_convert.hpp" />
     <ClInclude Include="source\d3d11\d3d11_resource.hpp" />
     <ClInclude Include="source\d3d11\d3d11_resource_call_vtable.inl" />
+    <ClInclude Include="source\d3d12\d3d12_async_pipeline.hpp" />
+    <ClInclude Include="source\d3d12\d3d12_async_pipeline_shaders.hpp" />
     <ClInclude Include="source\d3d12\d3d12_command_list.hpp" />
     <ClInclude Include="source\d3d12\d3d12_command_queue.hpp" />
     <ClInclude Include="source\d3d12\d3d12_command_queue_downlevel.hpp" />
     <ClInclude Include="source\d3d12\d3d12_descriptor_heap.hpp" />
     <ClInclude Include="source\d3d12\d3d12_device.hpp" />
+    <ClInclude Include="source\d3d12\d3d12_aftermath.hpp" />
+    <ClInclude Include="source\d3d12\d3d12_crash_report.hpp" />
+    <ClInclude Include="source\d3d12\d3d12_dred.hpp" />
     <ClInclude Include="source\d3d12\d3d12_device_downlevel.hpp" />
     <ClInclude Include="source\d3d12\d3d12_device_extensions.hpp" />
     <ClInclude Include="source\d3d12\d3d12_impl_command_list.hpp" />
